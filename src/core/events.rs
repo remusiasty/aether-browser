@@ -273,4 +273,5 @@ pub enum AppCommand {
     DownloadAndInstallUpdate,
     InstallUpdateFromFile,
     SetAutoCheckUpdates(bool),
+    SetUpdateChannel(crate::config::UpdateChannel),
 }

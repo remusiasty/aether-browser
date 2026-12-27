@@ -330,7 +330,14 @@ impl AetherBrowserApp {
                     self.state.updater.checking = false;
                     self.state.config.updater.last_checked_at = Some(res.checked_at_unix);
                     if let Some(ref c) = res.main_commit {
-                        self.state.config.updater.last_known_main_sha = Some(c.sha.clone());
+                        self.state
+                            .config
+                            .updater
+                            .last_known_shas
+                            .insert(res.branch_name.clone(), c.sha.clone());
+                        if res.channel == crate::config::UpdateChannel::Main {
+                            self.state.config.updater.last_known_main_sha = Some(c.sha.clone());
+                        }
                     }
                     self.state.updater.status_message = if res.update_available {
                         res.latest_release.as_ref().map(|r| {
@@ -342,7 +349,10 @@ impl AetherBrowserApp {
                     } else if let Some(ref c) = res.main_commit
                         && (c.changed_vs_last || c.changed_vs_build)
                     {
-                        Some(format!("New commit on main branch: {}", c.short_sha))
+                        Some(format!(
+                            "New commit on {} branch: {}",
+                            res.branch_name, c.short_sha
+                        ))
                     } else {
                         None
                     };
@@ -2588,16 +2598,31 @@ impl AetherBrowserApp {
             }
             AppCommand::CheckForUpdates => {
                 if !self.state.updater.checking {
+                    let channel = self.state.config.updater.channel;
                     self.state.updater.checking = true;
-                    self.state.updater.status_message =
-                        Some("Checking GitHub releases and main branch…".to_owned());
+                    self.state.updater.status_message = Some(format!(
+                        "Checking GitHub {} branch & releases…",
+                        channel.display_label()
+                    ));
                     let tx = self.updater_tx.clone();
                     let waker_arc = Arc::clone(&self.ui_waker);
-                    let last_sha = self.state.config.updater.last_known_main_sha.clone();
+                    let last_sha = self
+                        .state
+                        .config
+                        .updater
+                        .last_known_shas
+                        .get(channel.branch_name())
+                        .cloned()
+                        .or_else(|| {
+                            (channel == crate::config::UpdateChannel::Main)
+                                .then(|| self.state.config.updater.last_known_main_sha.clone())
+                                .flatten()
+                        });
                     let _ = std::thread::Builder::new()
                         .name("aether-updater".to_owned())
                         .spawn(move || {
-                            let res = crate::updater::check_github_updates(last_sha.as_deref());
+                            let res =
+                                crate::updater::check_github_updates(channel, last_sha.as_deref());
                             let _ = tx.send(UpdaterBgMsg::CheckFinished(Box::new(res)));
                             if let Ok(guard) = waker_arc.lock()
                                 && let Some(ref w) = *guard
@@ -2672,6 +2697,15 @@ impl AetherBrowserApp {
             AppCommand::SetAutoCheckUpdates(enabled) => {
                 self.state.config.updater.auto_check_on_startup = enabled;
                 self.save_config_now();
+            }
+            AppCommand::SetUpdateChannel(channel) => {
+                if self.state.config.updater.channel != channel {
+                    self.state.config.updater.channel = channel;
+                    self.state.updater.result = None;
+                    self.state.updater.downloaded_installer = None;
+                    self.save_config_now();
+                    self.handle_command(AppCommand::CheckForUpdates, ctx);
+                }
             }
         }
         ctx.request_repaint();

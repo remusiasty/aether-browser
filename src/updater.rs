@@ -1,6 +1,7 @@
+use crate::config::UpdateChannel;
 use crate::version::{
-    APP_VERSION, BUILD_COMMIT, REPO_API_MAIN_COMMIT, REPO_API_RELEASES_LATEST,
-    REPO_API_RELEASES_LIST, REPO_API_TAGS, REPO_URL, is_newer_version,
+    APP_VERSION, BUILD_COMMIT, REPO_API_RELEASES_LATEST, REPO_API_RELEASES_LIST, REPO_API_TAGS,
+    REPO_URL, branch_commit_api_url, is_newer_version,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ pub struct GitHubReleaseInfo {
     pub html_url: String,
     pub published_at: String,
     pub body: String,
+    pub prerelease: bool,
     pub windows_installer_url: Option<String>,
     pub windows_installer_name: Option<String>,
 }
@@ -32,6 +34,8 @@ pub struct MainBranchCommitInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateCheckResult {
     pub checked_at_unix: i64,
+    pub channel: UpdateChannel,
+    pub branch_name: String,
     pub current_version: String,
     pub build_commit: String,
     pub latest_release: Option<GitHubReleaseInfo>,
@@ -103,15 +107,24 @@ struct ApiTag {
     name: String,
 }
 
-/// Picks the newest version tag from GitHub `/tags` JSON (used when no formal Release is attached yet).
+/// Picks the newest channel-compatible version tag from GitHub `/tags` JSON.
 pub fn parse_github_tags_newest(
     json_str: &str,
     current_ver: &str,
+    channel: UpdateChannel,
 ) -> Result<Option<String>, String> {
     let tags: Vec<ApiTag> =
         serde_json::from_str(json_str).map_err(|e| format!("Invalid GitHub tags JSON: {e}"))?;
     let mut best: Option<String> = None;
     for t in tags {
+        let clean = t
+            .name
+            .trim()
+            .trim_start_matches('v')
+            .trim_start_matches('V');
+        if !channel.allows_release(clean, false) {
+            continue;
+        }
         if is_newer_version(&t.name, best.as_deref().unwrap_or(current_ver)) {
             best = Some(t.name);
         }
@@ -170,6 +183,7 @@ fn api_release_to_info(api: ApiRelease) -> GitHubReleaseInfo {
         },
         published_at: api.published_at.unwrap_or_default(),
         body: api.body.unwrap_or_default(),
+        prerelease: api.prerelease,
         windows_installer_url: installer.map(|a| a.browser_download_url.clone()),
         windows_installer_name: installer.map(|a| a.name.clone()),
     }
@@ -181,8 +195,11 @@ pub fn parse_github_release_json(json_str: &str) -> Result<GitHubReleaseInfo, St
     Ok(api_release_to_info(api))
 }
 
-/// Picks the newest non-draft release from GitHub `/releases?per_page=10` (handles prereleases & hotfix tags).
-pub fn parse_github_releases_best(json_str: &str) -> Result<Option<GitHubReleaseInfo>, String> {
+/// Picks the newest non-draft release from GitHub `/releases?per_page=10` matching the chosen branch channel.
+pub fn parse_github_releases_best(
+    json_str: &str,
+    channel: UpdateChannel,
+) -> Result<Option<GitHubReleaseInfo>, String> {
     let list: Vec<ApiRelease> = serde_json::from_str(json_str)
         .map_err(|e| format!("Invalid GitHub releases list JSON: {e}"))?;
     let mut best: Option<GitHubReleaseInfo> = None;
@@ -190,8 +207,10 @@ pub fn parse_github_releases_best(json_str: &str) -> Result<Option<GitHubRelease
         if api.draft {
             continue;
         }
-        let _ = api.prerelease;
         let info = api_release_to_info(api);
+        if !channel.allows_release(&info.clean_version, info.prerelease) {
+            continue;
+        }
         match &best {
             None => best = Some(info),
             Some(prev) => {
@@ -258,137 +277,127 @@ pub fn parse_github_main_commit_json(
     })
 }
 
-/// Checks GitHub Releases (`/releases/latest`, `/releases`, and `/tags` fallback) AND `main` branch head.
-pub fn check_github_updates(last_known_main_sha: Option<&str>) -> UpdateCheckResult {
+/// Checks GitHub Releases (filtered by `channel`) AND the selected GitHub branch head (`dev`, `beta`, or `main`).
+pub fn check_github_updates(
+    channel: UpdateChannel,
+    last_known_sha: Option<&str>,
+) -> UpdateCheckResult {
     let checked_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    let branch_name = channel.branch_name().to_owned();
 
     let mut latest_release = None;
     let mut update_available = false;
     let mut release_note = String::new();
     let mut err_notes: Vec<String> = Vec::new();
 
+    // First inspect channel-filtered releases list so Dev/Beta/Stable pick the highest match cleanly.
     match http_get_bytes(
-        REPO_API_RELEASES_LATEST,
+        REPO_API_RELEASES_LIST,
         "application/vnd.github+json",
         512 * 1024,
     ) {
-        Ok((200, body)) => match String::from_utf8(body)
-            .map_err(|e| e.to_string())
-            .and_then(|s| parse_github_release_json(&s))
-        {
-            Ok(rel) => {
-                update_available = is_newer_version(&rel.clean_version, APP_VERSION);
-                release_note = if update_available {
-                    format!(
-                        "New GitHub Release {} available (current {APP_VERSION})",
-                        rel.tag_name
-                    )
-                } else {
-                    format!(
-                        "Up to date on v{APP_VERSION} (latest release: {})",
-                        rel.tag_name
-                    )
-                };
-                latest_release = Some(rel);
-            }
-            Err(e) => err_notes.push(e),
-        },
-        Ok((404, _)) => {
-            // Try the full releases list first (catches prereleases / releases without `latest` pointer).
-            if let Ok((200, rbody)) = http_get_bytes(
-                REPO_API_RELEASES_LIST,
-                "application/vnd.github+json",
-                512 * 1024,
-            ) && let Ok(rstr) = String::from_utf8(rbody)
-                && let Ok(Some(rel)) = parse_github_releases_best(&rstr)
-            {
-                update_available = is_newer_version(&rel.clean_version, APP_VERSION);
-                release_note = if update_available {
-                    format!(
-                        "New GitHub Release {} available (current {APP_VERSION})",
-                        rel.tag_name
-                    )
-                } else {
-                    format!(
-                        "Up to date on v{APP_VERSION} (latest release: {})",
-                        rel.tag_name
-                    )
-                };
-                latest_release = Some(rel);
-            }
-
-            // If no formal GitHub Release exists yet, inspect GitHub tags (e.g. `0.1.0-fix`, `v0.1.1`).
-            if latest_release.is_none()
-                && let Ok((200, tbody)) =
-                    http_get_bytes(REPO_API_TAGS, "application/vnd.github+json", 256 * 1024)
-                && let Ok(tstr) = String::from_utf8(tbody)
-                && let Ok(Some(newer_tag)) = parse_github_tags_newest(&tstr, APP_VERSION)
-            {
-                let clean = newer_tag
-                    .trim()
-                    .trim_start_matches('v')
-                    .trim_start_matches('V')
-                    .to_owned();
-                update_available = true;
-                release_note = format!(
-                    "New version {newer_tag} tagged on GitHub (current {APP_VERSION}); attach a release installer or select Update from Package (.exe)."
-                );
-                latest_release = Some(GitHubReleaseInfo {
-                    tag_name: newer_tag.clone(),
-                    clean_version: clean,
-                    title: format!("Tag {newer_tag}"),
-                    html_url: format!("{REPO_URL}/releases/tag/{newer_tag}"),
-                    published_at: String::new(),
-                    body: String::new(),
-                    windows_installer_url: None,
-                    windows_installer_name: None,
-                });
-            }
-
-            if latest_release.is_none() {
-                release_note = format!(
-                    "No GitHub Releases published yet on remusiasty/aether-browser (running v{APP_VERSION})."
-                );
+        Ok((200, rbody)) => {
+            if let Ok(rstr) = String::from_utf8(rbody) {
+                match parse_github_releases_best(&rstr, channel) {
+                    Ok(Some(rel)) => {
+                        update_available = is_newer_version(&rel.clean_version, APP_VERSION);
+                        release_note = if update_available {
+                            format!(
+                                "New {} Release {} available (current {APP_VERSION})",
+                                channel.display_label(),
+                                rel.tag_name
+                            )
+                        } else {
+                            format!(
+                                "Up to date on v{APP_VERSION} ({} release: {})",
+                                channel.display_label(),
+                                rel.tag_name
+                            )
+                        };
+                        latest_release = Some(rel);
+                    }
+                    Ok(None) => {}
+                    Err(e) => err_notes.push(e),
+                }
             }
         }
-        Ok((status, _)) => {
-            err_notes.push(format!("GitHub Releases API returned HTTP {status}"));
-        }
+        Ok((404, _)) => {}
+        Ok((status, _)) => err_notes.push(format!("GitHub Releases API returned HTTP {status}")),
         Err(e) => err_notes.push(format!("Release check failed: {e}")),
     }
 
-    // Also inspect `/releases?per_page=10` when `/releases/latest` reports up-to-date so newer
-    // hotfixes/prereleases are still discovered immediately.
-    if !update_available
-        && let Ok((200, rbody)) = http_get_bytes(
-            REPO_API_RELEASES_LIST,
+    // Also probe `/releases/latest` when on Stable if list yielded nothing.
+    if latest_release.is_none()
+        && channel == UpdateChannel::Main
+        && let Ok((200, body)) = http_get_bytes(
+            REPO_API_RELEASES_LATEST,
             "application/vnd.github+json",
             512 * 1024,
         )
-        && let Ok(rstr) = String::from_utf8(rbody)
-        && let Ok(Some(best)) = parse_github_releases_best(&rstr)
-        && is_newer_version(&best.clean_version, APP_VERSION)
+        && let Ok(s) = String::from_utf8(body)
+        && let Ok(rel) = parse_github_release_json(&s)
+        && channel.allows_release(&rel.clean_version, rel.prerelease)
     {
-        update_available = true;
-        release_note = format!(
-            "New GitHub Release {} available (current {APP_VERSION})",
-            best.tag_name
-        );
-        latest_release = Some(best);
+        update_available = is_newer_version(&rel.clean_version, APP_VERSION);
+        release_note = if update_available {
+            format!(
+                "New Stable Release {} available (current {APP_VERSION})",
+                rel.tag_name
+            )
+        } else {
+            format!(
+                "Up to date on v{APP_VERSION} (latest release: {})",
+                rel.tag_name
+            )
+        };
+        latest_release = Some(rel);
+    }
+
+    // Tag fallback when no formal GitHub Release exists yet for this channel.
+    if latest_release.is_none() {
+        if let Ok((200, tbody)) =
+            http_get_bytes(REPO_API_TAGS, "application/vnd.github+json", 256 * 1024)
+            && let Ok(tstr) = String::from_utf8(tbody)
+            && let Ok(Some(newer_tag)) = parse_github_tags_newest(&tstr, APP_VERSION, channel)
+        {
+            let clean = newer_tag
+                .trim()
+                .trim_start_matches('v')
+                .trim_start_matches('V')
+                .to_owned();
+            update_available = true;
+            release_note = format!(
+                "New {} version {newer_tag} tagged on GitHub (current {APP_VERSION}); attach a release installer or select Install Package (.exe).",
+                channel.display_label()
+            );
+            latest_release = Some(GitHubReleaseInfo {
+                tag_name: newer_tag.clone(),
+                clean_version: clean,
+                title: format!("Tag {newer_tag}"),
+                html_url: format!("{REPO_URL}/releases/tag/{newer_tag}"),
+                published_at: String::new(),
+                body: String::new(),
+                prerelease: false,
+                windows_installer_url: None,
+                windows_installer_name: None,
+            });
+        } else if release_note.is_empty() {
+            release_note = format!(
+                "No {} Releases published yet on remusiasty/aether-browser (running v{APP_VERSION}).",
+                channel.display_label()
+            );
+        }
     }
 
     let mut main_commit = None;
-    match http_get_bytes(
-        REPO_API_MAIN_COMMIT,
-        "application/vnd.github+json",
-        512 * 1024,
-    ) {
+    let branch_api = branch_commit_api_url(&branch_name);
+    match http_get_bytes(&branch_api, "application/vnd.github+json", 512 * 1024) {
         Ok((200, body)) => match String::from_utf8(body)
             .map_err(|e| e.to_string())
-            .and_then(|s| parse_github_main_commit_json(&s, last_known_main_sha, BUILD_COMMIT))
+            .and_then(|s| parse_github_main_commit_json(&s, last_known_sha, BUILD_COMMIT))
         {
             Ok(commit) => {
                 main_commit = Some(commit);
@@ -396,21 +405,31 @@ pub fn check_github_updates(last_known_main_sha: Option<&str>) -> UpdateCheckRes
             Err(e) => err_notes.push(e),
         },
         Ok((404, _)) | Ok((409, _)) => {
-            if latest_release.is_none() {
+            if channel != UpdateChannel::Main {
+                if latest_release.is_none() {
+                    release_note = format!(
+                        "Branch '{branch_name}' has no commits pushed on remusiasty/aether-browser yet (running v{APP_VERSION})."
+                    );
+                }
+            } else if latest_release.is_none() {
                 release_note = format!(
                     "No public release/branch visible for remusiasty/aether-browser (running v{APP_VERSION}; repo may be Private or have no GitHub Release yet)."
                 );
             }
         }
         Ok((status, _)) => {
-            err_notes.push(format!("GitHub main branch check returned HTTP {status}"));
+            err_notes.push(format!(
+                "GitHub {branch_name} branch check returned HTTP {status}"
+            ));
         }
-        Err(e) => err_notes.push(format!("main branch check failed: {e}")),
+        Err(e) => err_notes.push(format!("{branch_name} branch check failed: {e}")),
     }
 
     let error = (!err_notes.is_empty()).then(|| err_notes.join(" • "));
     UpdateCheckResult {
         checked_at_unix,
+        channel,
+        branch_name,
         current_version: APP_VERSION.to_owned(),
         build_commit: BUILD_COMMIT.to_owned(),
         latest_release,
@@ -879,10 +898,14 @@ mod tests {
         let hotfix = parse_github_release_json(hotfix_json)?;
         assert!(is_newer_version(&hotfix.clean_version, "0.1.0"));
 
-        let tags_json = r#"[{"name":"0.1.0"},{"name":"0.1.0-fix"}]"#;
+        let tags_json = r#"[{"name":"0.1.0"},{"name":"0.1.0-fix"},{"name":"0.1.2-beta"}]"#;
         assert_eq!(
-            parse_github_tags_newest(tags_json, "0.1.0")?.as_deref(),
+            parse_github_tags_newest(tags_json, "0.1.0", UpdateChannel::Main)?.as_deref(),
             Some("0.1.0-fix")
+        );
+        assert_eq!(
+            parse_github_tags_newest(tags_json, "0.1.0", UpdateChannel::Beta)?.as_deref(),
+            Some("0.1.2-beta")
         );
 
         let releases_list_json = r#"[
@@ -899,24 +922,49 @@ mod tests {
                 "assets": []
             },
             {
-                "tag_name": "v0.1.1",
+                "tag_name": "0.1.1-fix",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "AetherBrowserSetup-0.1.1-fix-win64.exe",
+                        "browser_download_url": "https://github.com/remusiasty/aether-browser/releases/download/0.1.1-fix/AetherBrowserSetup-0.1.1-fix-win64.exe"
+                    }
+                ]
+            },
+            {
+                "tag_name": "v0.1.2-beta",
                 "draft": false,
                 "prerelease": true,
                 "assets": [
                     {
-                        "name": "AetherBrowser-0.1.1-win64.zip",
-                        "browser_download_url": "https://github.com/remusiasty/aether-browser/releases/download/v0.1.1/AetherBrowser-0.1.1-win64.zip"
+                        "name": "AetherBrowser-0.1.2-beta-win64.zip",
+                        "browser_download_url": "https://github.com/remusiasty/aether-browser/releases/download/v0.1.2-beta/AetherBrowser-0.1.2-beta-win64.zip"
                     }
                 ]
+            },
+            {
+                "tag_name": "v0.1.3-dev",
+                "draft": false,
+                "prerelease": true,
+                "assets": []
             }
         ]"#;
-        let best = parse_github_releases_best(releases_list_json)?
-            .ok_or_else(|| "Expected best non-draft release".to_owned())?;
-        assert_eq!(best.clean_version, "0.1.1");
+        let best_main = parse_github_releases_best(releases_list_json, UpdateChannel::Main)?
+            .ok_or_else(|| "Expected best stable release".to_owned())?;
+        assert_eq!(best_main.clean_version, "0.1.1-fix");
         assert_eq!(
-            best.windows_installer_name.as_deref(),
-            Some("AetherBrowser-0.1.1-win64.zip")
+            best_main.windows_installer_name.as_deref(),
+            Some("AetherBrowserSetup-0.1.1-fix-win64.exe")
         );
+
+        let best_beta = parse_github_releases_best(releases_list_json, UpdateChannel::Beta)?
+            .ok_or_else(|| "Expected best beta release".to_owned())?;
+        assert_eq!(best_beta.clean_version, "0.1.2-beta");
+
+        let best_dev = parse_github_releases_best(releases_list_json, UpdateChannel::Dev)?
+            .ok_or_else(|| "Expected best dev release".to_owned())?;
+        assert_eq!(best_dev.clean_version, "0.1.3-dev");
         Ok(())
     }
 

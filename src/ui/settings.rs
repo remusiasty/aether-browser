@@ -1,7 +1,7 @@
 use crate::config::{
     AppearanceMode, BackdropKind, CookiePolicy, CustomSearchAlias, DownloadBehavior, FlagOverride,
     GlassPreset, GpuQualityMode, InternalPage, SidebarConfig, SidebarSection, StartupBehavior,
-    feature_flag_catalog, search_engine_presets,
+    UpdateChannel, feature_flag_catalog, search_engine_presets,
 };
 use crate::core::{AppCommand, AppState, SettingsAnchor};
 use crate::platform::{pick_directory, pick_image_file, pick_open_file};
@@ -535,7 +535,7 @@ pub fn render_internal_settings_page(
 
                     if (active_cat == CAT_ABOUT || active_cat == CAT_ALL)
                         && (!searching
-                            || "about version 0.1.1 0.1.0 remusiasty github masterkpg rust-glass update release main changelog"
+                            || "about version 0.1.1-fix 0.1.1 0.1.0 remusiasty github masterkpg rust-glass update release branch channel dev beta stable main changelog"
                                 .contains(&q)
                             || q.contains("about")
                             || q.contains("ver")
@@ -2182,11 +2182,12 @@ fn render_about_section(
 ) {
     use crate::version::{
         APP_NAME, APP_VERSION, AUTHOR_GITHUB_URL, AUTHOR_NAME, BUILD_COMMIT, CHANGELOG,
-        LIQUID_GLASS_AUTHOR, LIQUID_GLASS_URL, RELEASE_CHANNEL, REPO_URL, split_changelog,
+        LIQUID_GLASS_AUTHOR, LIQUID_GLASS_URL, REPO_URL, split_changelog,
     };
 
     let state = props.state;
     let upd = &state.updater;
+    let cur_channel = state.config.updater.channel;
     let dark = ui.surface.darkness() > 0.5;
     let accent = ui.ctx.theme.accent.ensure_contrast_on(dark);
 
@@ -2210,7 +2211,7 @@ fn render_about_section(
                     ui.spacing = 8.0;
                     ui.heading(APP_NAME);
                     ui.styled_text(
-                        &format!("v{APP_VERSION} ({RELEASE_CHANNEL})"),
+                        &format!("v{APP_VERSION} • {}", cur_channel.display_label()),
                         rust_glass::text::TextStyle::new(13.0).weight(Weight::Semibold),
                         accent,
                     );
@@ -2237,14 +2238,17 @@ fn render_about_section(
         });
     });
 
-    // 2. GitHub Releases & main Branch Update Card
+    // 2. GitHub Releases & Multi-Branch Update Card
     glass_card(ui, props.glass_active, |ui| {
         ui.spacing = 8.0;
         ui.horizontal(|ui| {
             ui.scope(|ui| {
                 ui.spacing = 2.0;
-                ui.strong("Updates & Main Branch Monitor");
-                ui.caption("Tracks GitHub Releases & main branch updates.");
+                ui.strong("Updates & Branch Channel");
+                ui.caption(&format!(
+                    "Tracking github.com/remusiasty/aether-browser/tree/{}",
+                    cur_channel.branch_name()
+                ));
             });
             ui.spacer();
             if ui
@@ -2279,6 +2283,32 @@ fn render_about_section(
                 output.commands.push(AppCommand::CheckForUpdates);
             }
         });
+
+        SettingsRow::new("Release Branch / Update Channel")
+            .icon(Icon::Layers, accent)
+            .show(ui, |ui| {
+                let mut chan_idx = match cur_channel {
+                    UpdateChannel::Dev => 0,
+                    UpdateChannel::Beta => 1,
+                    UpdateChannel::Main => 2,
+                };
+                if ui
+                    .add(
+                        Segmented::new(&mut chan_idx, &["Dev", "Beta", "Stable (main)"])
+                            .width(300.0),
+                    )
+                    .changed()
+                {
+                    let next_chan = match chan_idx {
+                        0 => UpdateChannel::Dev,
+                        1 => UpdateChannel::Beta,
+                        _ => UpdateChannel::Main,
+                    };
+                    output
+                        .commands
+                        .push(AppCommand::SetUpdateChannel(next_chan));
+                }
+            });
 
         SettingsRow::new("Check GitHub for updates automatically at startup")
             .icon(Icon::Download, accent)
@@ -2433,15 +2463,16 @@ fn render_about_section(
             }
 
             if let Some(commit) = &res.main_commit {
+                let bname = res.branch_name.as_str();
                 let branch_flag = if commit.changed_vs_last || commit.changed_vs_build {
-                    "New change on main"
+                    format!("New change on {bname}")
                 } else {
-                    "main synced"
+                    format!("{bname} synced")
                 };
                 ui.horizontal(|ui| {
                     ui.spacing = 8.0;
                     ui.caption(&format!(
-                        "[{branch_flag}] main @ {}: {}",
+                        "[{branch_flag}] {bname} @ {}: {}",
                         commit.short_sha, commit.message
                     ));
                     ui.spacer();

@@ -23,7 +23,17 @@ pub const REPO_API_RELEASES_LIST: &str =
 pub const REPO_API_MAIN_COMMIT: &str =
     "https://api.github.com/repos/remusiasty/aether-browser/commits/main";
 pub const REPO_API_TAGS: &str =
-    "https://api.github.com/repos/remusiasty/aether-browser/tags?per_page=10";
+    "https://api.github.com/repos/remusiasty/aether-browser/tags?per_page=15";
+
+/// Returns the GitHub REST commit API endpoint for a tracked release branch (`dev`, `beta`, `main`).
+pub fn branch_commit_api_url(branch: &str) -> String {
+    format!("https://api.github.com/repos/remusiasty/aether-browser/commits/{branch}")
+}
+
+/// Returns the GitHub web URL for inspecting a tracked release branch (`dev`, `beta`, `main`).
+pub fn branch_tree_url(branch: &str) -> String {
+    format!("{REPO_URL}/tree/{branch}")
+}
 
 /// Upstream Liquid Glass UI components attribution.
 pub const LIQUID_GLASS_AUTHOR: &str = "MasterKPG";
@@ -39,6 +49,16 @@ pub struct ChangelogEntry {
 
 /// Complete ordered release history (newest first).
 pub const CHANGELOG: &[ChangelogEntry] = &[
+    ChangelogEntry {
+        version: "0.1.1-fix",
+        date: "2026-12-27",
+        title: "Branch Channels & Release Updater",
+        notes: &[
+            "Added update branch channel selector in Settings: Dev, Beta, and Stable (main)",
+            "Updated commit monitoring, GitHub release filtering, and tag discovery per channel",
+            "Shipped 0.1.1-fix installer package and multi-channel updater verification",
+        ],
+    },
     ChangelogEntry {
         version: "0.1.1",
         date: "2026-12-27",
@@ -101,6 +121,7 @@ pub fn parse_version_rank(raw: &str) -> Option<(u64, u64, u64, i32)> {
             let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
             digits.parse::<i32>().unwrap_or(1).max(1)
         }
+        Some(s) if s.starts_with("dev") || s.starts_with("nightly") || s.starts_with("test") => -4,
         Some(s) if s.starts_with("alpha") => -3,
         Some(s) if s.starts_with("beta") => -2,
         Some(_) => -1,
@@ -128,24 +149,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_v0_1_1_changelog_ordering_and_patch_increment() {
-        assert_eq!(APP_VERSION, "0.1.1");
-        assert_eq!(CHANGELOG.len(), 3);
-        assert_eq!(CHANGELOG[0].version, "0.1.1");
-        assert_eq!(CHANGELOG[1].version, "0.1.0-fix");
-        assert_eq!(CHANGELOG[2].version, "0.1.0");
-        assert_eq!(CHANGELOG[2].notes, &["Initial release"]);
+    fn exposes_v0_1_1_fix_changelog_ordering_and_patch_increment() {
+        assert_eq!(APP_VERSION, "0.1.1-fix");
+        assert_eq!(CHANGELOG.len(), 4);
+        assert_eq!(CHANGELOG[0].version, "0.1.1-fix");
+        assert_eq!(CHANGELOG[1].version, "0.1.1");
+        assert_eq!(CHANGELOG[2].version, "0.1.0-fix");
+        assert_eq!(CHANGELOG[3].version, "0.1.0");
+        assert_eq!(CHANGELOG[3].notes, &["Initial release"]);
         let (recent, older) = split_changelog(CHANGELOG);
         assert_eq!(recent.len(), 2);
-        assert_eq!(older.len(), 1);
-        assert_eq!(older[0].version, "0.1.0");
+        assert_eq!(older.len(), 2);
+        assert_eq!(older[0].version, "0.1.0-fix");
+        assert_eq!(older[1].version, "0.1.0");
 
         assert_eq!(next_patch_version("0.1.0").as_deref(), Some("0.1.1"));
-        assert_eq!(next_patch_version("0.1.1").as_deref(), Some("0.1.2"));
+        assert_eq!(next_patch_version("0.1.1-fix").as_deref(), Some("0.1.2"));
+        assert!(is_newer_version("0.1.1-fix", "0.1.1"));
         assert!(is_newer_version("0.1.1", "0.1.0-fix"));
         assert!(is_newer_version("0.1.0-fix", "0.1.0"));
-        assert!(!is_newer_version("0.1.0-beta", "0.1.0"));
-        assert!(!is_newer_version("0.1.1", "0.1.1"));
+        assert!(!is_newer_version("0.1.1-beta", "0.1.1"));
+        assert!(!is_newer_version("0.1.1-fix", "0.1.1-fix"));
     }
 
     #[test]

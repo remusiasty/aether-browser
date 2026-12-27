@@ -718,23 +718,79 @@ impl GlassPreset {
     }
 }
 
-/// GitHub Release and `main` branch update checker settings.
+/// Release branch monitored by the built-in updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UpdateChannel {
+    Dev,
+    Beta,
+    #[default]
+    Main,
+}
+
+impl UpdateChannel {
+    pub const fn branch_name(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Beta => "beta",
+            Self::Main => "main",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Dev => "Dev",
+            Self::Beta => "Beta",
+            Self::Main => "Stable (main)",
+        }
+    }
+
+    /// Returns whether a GitHub release/tag matches this branch channel.
+    pub fn allows_release(self, clean_ver: &str, github_prerelease: bool) -> bool {
+        let lower = clean_ver.to_ascii_lowercase();
+        match self {
+            Self::Dev => true,
+            Self::Beta => {
+                !lower.contains("-alpha")
+                    && !lower.contains("-dev")
+                    && !lower.contains("-nightly")
+                    && !lower.contains("-test")
+            }
+            Self::Main => {
+                !github_prerelease
+                    && !lower.contains("-alpha")
+                    && !lower.contains("-beta")
+                    && !lower.contains("-dev")
+                    && !lower.contains("-rc")
+                    && !lower.contains("-test")
+                    && !lower.contains("-nightly")
+            }
+        }
+    }
+}
+
+/// GitHub Release and branch update checker settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdaterSettings {
     #[serde(default = "default_true")]
     pub auto_check_on_startup: bool,
     #[serde(default)]
+    pub channel: UpdateChannel,
+    #[serde(default)]
     pub last_checked_at: Option<i64>,
     #[serde(default)]
     pub last_known_main_sha: Option<String>,
+    #[serde(default)]
+    pub last_known_shas: BTreeMap<String, String>,
 }
 
 impl Default for UpdaterSettings {
     fn default() -> Self {
         Self {
             auto_check_on_startup: true,
+            channel: UpdateChannel::Main,
             last_checked_at: None,
             last_known_main_sha: None,
+            last_known_shas: BTreeMap::new(),
         }
     }
 }
