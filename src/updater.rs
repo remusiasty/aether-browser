@@ -318,8 +318,10 @@ pub fn check_github_updates(last_known_main_sha: Option<&str>) -> UpdateCheckRes
             Err(e) => err_notes.push(e),
         },
         Ok((404, _)) | Ok((409, _)) => {
-            if release_note.is_empty() {
-                release_note = "Repository main branch has no published commits yet.".to_owned();
+            if latest_release.is_none() {
+                release_note = format!(
+                    "No public release/branch visible for remusiasty/aether-browser (running v{APP_VERSION}; repo may be Private or have no GitHub Release yet)."
+                );
             }
         }
         Ok((status, _)) => {
