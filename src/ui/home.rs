@@ -177,7 +177,7 @@ fn gather_pinned_apps(props: &HomePageProps<'_>) -> Vec<PinnedAppItem> {
 }
 
 /// Renders Aether's theme-matched Start Page (`aether://home`) cleanly over the browser's single
-/// root wallpaper without duplicate wallpaper layers, with Liquid Glass / `[Exp]` UI cards,
+/// root wallpaper without duplicate wallpaper layers, with Liquid Glass / wallpaper-blur UI cards,
 /// site favicons, deduplicated Most Visited sites, and native right-click context actions.
 pub fn render_home_start_page(
     ctx: &mut Context,
@@ -192,7 +192,7 @@ pub fn render_home_start_page(
     let exp_blur = effective.is_experimental();
     let use_glass_surfaces = props.glass_active && (effective == AppearanceMode::Glass || exp_blur);
 
-    // Let the single browser-wide wallpaper shine through cleanly in Glass / [Exp] modes;
+    // Let the single browser-wide wallpaper shine through cleanly in Glass / wallpaper-blur modes;
     // never draw a second overlapping wallpaper layer on top of it.
     let bg = if effective == AppearanceMode::Glass && props.glass_active {
         Color::rgba(0.04, 0.05, 0.08, 0.14)

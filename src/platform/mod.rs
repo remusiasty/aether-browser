@@ -253,6 +253,17 @@ pub fn pick_image_file(initial: Option<&std::path::Path>) -> Option<PathBuf> {
     dialog.pick_file()
 }
 
+/// Pick a local Windows update installer (`.exe` / `.msi`) using the native OS file dialog.
+pub fn pick_update_installer_file(initial: Option<&std::path::Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Select Aether Browser Update Installer")
+        .add_filter("Aether Installer (*.exe, *.msi)", &["exe", "msi"]);
+    if let Some(dir) = initial {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_file()
+}
+
 /// Open an existing directory in the OS file manager.
 pub fn open_directory(path: &std::path::Path) {
     let _ = std::fs::create_dir_all(path);

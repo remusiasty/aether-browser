@@ -535,7 +535,7 @@ pub fn render_internal_settings_page(
 
                     if (active_cat == CAT_ABOUT || active_cat == CAT_ALL)
                         && (!searching
-                            || "about version 0.1.0 remusiasty github masterkpg rust-glass update release main changelog"
+                            || "about version 0.1.1 0.1.0 remusiasty github masterkpg rust-glass update release main changelog"
                                 .contains(&q)
                             || q.contains("about")
                             || q.contains("ver")
@@ -582,78 +582,43 @@ fn render_appearance_section(
             ));
         });
 
-        let mut main_idx = match state.config.appearance_mode {
-            AppearanceMode::DefaultExp => 0,
-            AppearanceMode::DarkExp => 1,
-            AppearanceMode::LightExp => 2,
-            AppearanceMode::Glass => 3,
-            AppearanceMode::Default => 0,
-            AppearanceMode::Dark => 1,
-            AppearanceMode::Light => 2,
-        };
-        if ui
-            .add(
-                Segmented::new(
-                    &mut main_idx,
-                    &["System Blur", "Dark Blur", "Light Blur", "Liquid Glass"],
-                )
-                .width(ui.available_width().min(560.0)),
-            )
-            .changed()
-        {
-            let next_mode = match main_idx {
-                1 => AppearanceMode::DarkExp,
-                2 => AppearanceMode::LightExp,
-                3 => AppearanceMode::Glass,
-                _ => AppearanceMode::DefaultExp,
+        ui.grid(4, 8.0, |ui, col| {
+            let (lbl, mode) = match col {
+                0 => ("System", AppearanceMode::DefaultExp),
+                1 => ("Dark", AppearanceMode::DarkExp),
+                2 => ("Light", AppearanceMode::LightExp),
+                _ => ("Liquid Glass", AppearanceMode::Glass),
             };
-            output
-                .commands
-                .push(AppCommand::SetAppearanceMode(next_mode));
-        }
+            let mut btn = Button::new(lbl).width(ui.available_width()).static_press();
+            if state.config.appearance_mode == mode {
+                btn = btn.prominent();
+            }
+            if ui.add(btn).clicked {
+                output.commands.push(AppCommand::SetAppearanceMode(mode));
+            }
+        });
 
         ui.space(2.0);
         ui.horizontal(|ui| {
-            ui.spacing = 6.0;
-            ui.strong("Classic Solid Themes");
-            ui.caption("Switch between Wallpaper Blur (Main) and solid opaque panels");
+            ui.spacing = 8.0;
+            ui.strong("Classic Solid");
+            ui.caption("Opaque panels without wallpaper blur");
+            ui.spacer();
+            for (lbl, solid_mode) in [
+                ("Dark Solid", AppearanceMode::Dark),
+                ("Light Solid", AppearanceMode::Light),
+            ] {
+                let mut btn = Button::new(lbl).small().static_press();
+                if state.config.appearance_mode == solid_mode {
+                    btn = btn.prominent();
+                }
+                if ui.add(btn).clicked {
+                    output
+                        .commands
+                        .push(AppCommand::SetAppearanceMode(solid_mode));
+                }
+            }
         });
-        let mut solid_idx = match state.config.appearance_mode {
-            AppearanceMode::Default => 1,
-            AppearanceMode::Dark => 2,
-            AppearanceMode::Light => 3,
-            _ => 0,
-        };
-        if ui
-            .add(
-                Segmented::new(
-                    &mut solid_idx,
-                    &[
-                        "Wallpaper Blur (Main)",
-                        "System Solid",
-                        "Dark Solid",
-                        "Light Solid",
-                    ],
-                )
-                .width(ui.available_width().min(620.0)),
-            )
-            .changed()
-        {
-            let next_mode = match solid_idx {
-                1 => AppearanceMode::Default,
-                2 => AppearanceMode::Dark,
-                3 => AppearanceMode::Light,
-                _ => match state.config.appearance_mode {
-                    AppearanceMode::Default => AppearanceMode::DefaultExp,
-                    AppearanceMode::Dark => AppearanceMode::DarkExp,
-                    AppearanceMode::Light => AppearanceMode::LightExp,
-                    other => other,
-                },
-            };
-            output
-                .commands
-                .push(AppCommand::SetAppearanceMode(next_mode));
-        }
 
         let mut g = glass.clone();
         let mut glass_changed = false;
@@ -2279,9 +2244,21 @@ fn render_about_section(
             ui.scope(|ui| {
                 ui.spacing = 2.0;
                 ui.strong("Updates & Main Branch Monitor");
-                ui.caption("Checks GitHub Releases and commits on github.com/remusiasty/aether-browser/tree/main.");
+                ui.caption("Tracks GitHub Releases & main branch updates.");
             });
             ui.spacer();
+            if ui
+                .add(
+                    Button::new("Install Package (.exe)…")
+                        .icon(Icon::Folder)
+                        .small()
+                        .static_press(),
+                )
+                .clicked
+                && !upd.downloading
+            {
+                output.commands.push(AppCommand::InstallUpdateFromFile);
+            }
             let check_lbl = if upd.checking {
                 "Checking…"
             } else {
@@ -2297,6 +2274,7 @@ fn render_about_section(
                 )
                 .clicked
                 && !upd.checking
+                && !upd.downloading
             {
                 output.commands.push(AppCommand::CheckForUpdates);
             }
@@ -2315,6 +2293,49 @@ fn render_about_section(
             ui.secondary(msg);
         }
 
+        if upd.downloading
+            && let Some((received, total_opt)) = upd.download_progress
+        {
+            let (frac, pct_label) = match total_opt.filter(|&t| t > 0) {
+                Some(tot) => {
+                    let f = (received as f32 / tot as f32).clamp(0.02, 1.0);
+                    (
+                        f,
+                        format!(
+                            "Downloading update: {:.0}% ({} / {})",
+                            f * 100.0,
+                            crate::sidebar::downloads::format_download_bytes(
+                                i64::try_from(received).unwrap_or(i64::MAX),
+                            ),
+                            crate::sidebar::downloads::format_download_bytes(
+                                i64::try_from(tot).unwrap_or(i64::MAX),
+                            ),
+                        ),
+                    )
+                }
+                None => (
+                    0.35,
+                    format!(
+                        "Downloading update: {}",
+                        crate::sidebar::downloads::format_download_bytes(
+                            i64::try_from(received).unwrap_or(i64::MAX),
+                        ),
+                    ),
+                ),
+            };
+            ui.caption(&pct_label);
+            let track_w = ui.available_width().max(120.0);
+            let track_rect = ui.allocate(vec2(track_w, 8.0));
+            let track_col = ui.surface.text_color().alpha(0.14);
+            let fill_rect = Rect::from_min_size(
+                track_rect.min,
+                vec2((track_rect.width() * frac).max(8.0), track_rect.height()),
+            );
+            let mut p = ui.painter();
+            p.fill(track_rect, Corner::Capsule, track_col);
+            p.fill(fill_rect, Corner::Capsule, accent);
+        }
+
         if let Some(res) = &upd.result {
             if !res.release_status_note.is_empty() {
                 if res.update_available {
@@ -2328,21 +2349,62 @@ fn render_about_section(
                 }
             }
 
-            if let Some(rel) = &res.latest_release {
+            if res.latest_release.is_some()
+                || res.update_available
+                || upd.downloaded_installer.is_some()
+            {
+                let rel_url = res
+                    .latest_release
+                    .as_ref()
+                    .map(|r| r.html_url.clone())
+                    .unwrap_or_else(|| format!("{REPO_URL}/releases"));
                 ui.horizontal(|ui| {
                     ui.spacing = 8.0;
-                    ui.caption(&format!("Release: {} ({})", rel.title, rel.tag_name));
+                    if let Some(rel) = &res.latest_release {
+                        ui.caption(&format!("Release: {} ({})", rel.title, rel.tag_name));
+                    }
                     ui.spacer();
-                    if res.update_available && rel.windows_installer_url.is_some() {
-                        let dl_lbl = if upd.downloading {
-                            "Downloading…"
-                        } else {
-                            "Download & Install Update"
-                        };
-                        if ui
+                    if upd
+                        .downloaded_installer
+                        .as_ref()
+                        .is_some_and(|p| p.is_file())
+                        && ui
                             .add(
-                                Button::new(dl_lbl)
-                                    .icon(Icon::Download)
+                                Button::new("Run Installer & Restart")
+                                    .icon(Icon::Flash)
+                                    .prominent()
+                                    .small()
+                                    .static_press(),
+                            )
+                            .clicked
+                    {
+                        output.commands.push(AppCommand::DownloadAndInstallUpdate);
+                    } else if res.update_available
+                        && let Some(rel) = &res.latest_release
+                    {
+                        if rel.windows_installer_url.is_some() {
+                            let dl_lbl: String = if upd.downloading {
+                                "Downloading…".to_owned()
+                            } else {
+                                format!("Download & Update to {}", rel.tag_name)
+                            };
+                            if ui
+                                .add(
+                                    Button::new(&dl_lbl)
+                                        .icon(Icon::Download)
+                                        .prominent()
+                                        .small()
+                                        .static_press(),
+                                )
+                                .clicked
+                                && !upd.downloading
+                            {
+                                output.commands.push(AppCommand::DownloadAndInstallUpdate);
+                            }
+                        } else if ui
+                            .add(
+                                Button::new("Select Update Package (.exe)…")
+                                    .icon(Icon::Folder)
                                     .prominent()
                                     .small()
                                     .static_press(),
@@ -2350,7 +2412,7 @@ fn render_about_section(
                             .clicked
                             && !upd.downloading
                         {
-                            output.commands.push(AppCommand::DownloadAndInstallUpdate);
+                            output.commands.push(AppCommand::InstallUpdateFromFile);
                         }
                     }
                     if ui
@@ -2363,7 +2425,7 @@ fn render_about_section(
                         .clicked
                     {
                         output.commands.push(AppCommand::NewTab {
-                            url: Some(rel.html_url.clone()),
+                            url: Some(rel_url),
                             private_mode: false,
                         });
                     }

@@ -1,9 +1,9 @@
 use crate::version::{
-    APP_VERSION, BUILD_COMMIT, REPO_API_MAIN_COMMIT, REPO_API_RELEASES_LATEST, REPO_API_TAGS,
-    REPO_URL, is_newer_version,
+    APP_VERSION, BUILD_COMMIT, REPO_API_MAIN_COMMIT, REPO_API_RELEASES_LATEST,
+    REPO_API_RELEASES_LIST, REPO_API_TAGS, REPO_URL, is_newer_version,
 };
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +45,7 @@ pub struct UpdateCheckResult {
 pub struct UpdaterUiState {
     pub checking: bool,
     pub downloading: bool,
+    pub download_progress: Option<(u64, Option<u64>)>,
     pub result: Option<UpdateCheckResult>,
     pub downloaded_installer: Option<PathBuf>,
     pub status_message: Option<String>,
@@ -67,6 +68,10 @@ struct ApiRelease {
     published_at: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     assets: Vec<ApiReleaseAsset>,
 }
@@ -125,9 +130,7 @@ pub fn is_trusted_github_asset_url(raw: &str) -> bool {
         || lower.starts_with("https://github-releases.githubusercontent.com/")
 }
 
-pub fn parse_github_release_json(json_str: &str) -> Result<GitHubReleaseInfo, String> {
-    let api: ApiRelease =
-        serde_json::from_str(json_str).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+fn api_release_to_info(api: ApiRelease) -> GitHubReleaseInfo {
     let clean_version = api
         .tag_name
         .trim()
@@ -156,7 +159,7 @@ pub fn parse_github_release_json(json_str: &str) -> Result<GitHubReleaseInfo, St
             })
         });
 
-    Ok(GitHubReleaseInfo {
+    GitHubReleaseInfo {
         tag_name: api.tag_name,
         clean_version,
         title,
@@ -169,7 +172,40 @@ pub fn parse_github_release_json(json_str: &str) -> Result<GitHubReleaseInfo, St
         body: api.body.unwrap_or_default(),
         windows_installer_url: installer.map(|a| a.browser_download_url.clone()),
         windows_installer_name: installer.map(|a| a.name.clone()),
-    })
+    }
+}
+
+pub fn parse_github_release_json(json_str: &str) -> Result<GitHubReleaseInfo, String> {
+    let api: ApiRelease =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+    Ok(api_release_to_info(api))
+}
+
+/// Picks the newest non-draft release from GitHub `/releases?per_page=10` (handles prereleases & hotfix tags).
+pub fn parse_github_releases_best(json_str: &str) -> Result<Option<GitHubReleaseInfo>, String> {
+    let list: Vec<ApiRelease> = serde_json::from_str(json_str)
+        .map_err(|e| format!("Invalid GitHub releases list JSON: {e}"))?;
+    let mut best: Option<GitHubReleaseInfo> = None;
+    for api in list {
+        if api.draft {
+            continue;
+        }
+        let _ = api.prerelease;
+        let info = api_release_to_info(api);
+        match &best {
+            None => best = Some(info),
+            Some(prev) => {
+                if is_newer_version(&info.clean_version, &prev.clean_version)
+                    || (info.clean_version == prev.clean_version
+                        && info.windows_installer_url.is_some()
+                        && prev.windows_installer_url.is_none())
+                {
+                    best = Some(info);
+                }
+            }
+        }
+    }
+    Ok(best)
 }
 
 pub fn parse_github_main_commit_json(
@@ -222,7 +258,7 @@ pub fn parse_github_main_commit_json(
     })
 }
 
-/// Checks GitHub Releases (`/releases/latest`) AND the remote `main` branch commit head.
+/// Checks GitHub Releases (`/releases/latest`, `/releases`, and `/tags` fallback) AND `main` branch head.
 pub fn check_github_updates(last_known_main_sha: Option<&str>) -> UpdateCheckResult {
     let checked_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -261,36 +297,58 @@ pub fn check_github_updates(last_known_main_sha: Option<&str>) -> UpdateCheckRes
             Err(e) => err_notes.push(e),
         },
         Ok((404, _)) => {
-            // If no formal GitHub Release has been published yet, check GitHub tags (e.g. `0.1.0-fix`) cleanly.
-            let mut tag_hit: Option<String> = None;
-            if let Ok((200, tbody)) =
-                http_get_bytes(REPO_API_TAGS, "application/vnd.github+json", 256 * 1024)
+            // Try the full releases list first (catches prereleases / releases without `latest` pointer).
+            if let Ok((200, rbody)) = http_get_bytes(
+                REPO_API_RELEASES_LIST,
+                "application/vnd.github+json",
+                512 * 1024,
+            ) && let Ok(rstr) = String::from_utf8(rbody)
+                && let Ok(Some(rel)) = parse_github_releases_best(&rstr)
+            {
+                update_available = is_newer_version(&rel.clean_version, APP_VERSION);
+                release_note = if update_available {
+                    format!(
+                        "New GitHub Release {} available (current {APP_VERSION})",
+                        rel.tag_name
+                    )
+                } else {
+                    format!(
+                        "Up to date on v{APP_VERSION} (latest release: {})",
+                        rel.tag_name
+                    )
+                };
+                latest_release = Some(rel);
+            }
+
+            // If no formal GitHub Release exists yet, inspect GitHub tags (e.g. `0.1.0-fix`, `v0.1.1`).
+            if latest_release.is_none()
+                && let Ok((200, tbody)) =
+                    http_get_bytes(REPO_API_TAGS, "application/vnd.github+json", 256 * 1024)
                 && let Ok(tstr) = String::from_utf8(tbody)
                 && let Ok(Some(newer_tag)) = parse_github_tags_newest(&tstr, APP_VERSION)
             {
-                tag_hit = Some(newer_tag);
-            }
-            if let Some(tag) = tag_hit {
-                let clean = tag
+                let clean = newer_tag
                     .trim()
                     .trim_start_matches('v')
                     .trim_start_matches('V')
                     .to_owned();
                 update_available = true;
                 release_note = format!(
-                    "New version {tag} tagged on GitHub (current {APP_VERSION}); publish release assets to enable 1-click install."
+                    "New version {newer_tag} tagged on GitHub (current {APP_VERSION}); attach a release installer or select Update from Package (.exe)."
                 );
                 latest_release = Some(GitHubReleaseInfo {
-                    tag_name: tag.clone(),
+                    tag_name: newer_tag.clone(),
                     clean_version: clean,
-                    title: format!("Tag {tag}"),
-                    html_url: format!("{REPO_URL}/releases/tag/{tag}"),
+                    title: format!("Tag {newer_tag}"),
+                    html_url: format!("{REPO_URL}/releases/tag/{newer_tag}"),
                     published_at: String::new(),
                     body: String::new(),
                     windows_installer_url: None,
                     windows_installer_name: None,
                 });
-            } else {
+            }
+
+            if latest_release.is_none() {
                 release_note = format!(
                     "No GitHub Releases published yet on remusiasty/aether-browser (running v{APP_VERSION})."
                 );
@@ -300,6 +358,26 @@ pub fn check_github_updates(last_known_main_sha: Option<&str>) -> UpdateCheckRes
             err_notes.push(format!("GitHub Releases API returned HTTP {status}"));
         }
         Err(e) => err_notes.push(format!("Release check failed: {e}")),
+    }
+
+    // Also inspect `/releases?per_page=10` when `/releases/latest` reports up-to-date so newer
+    // hotfixes/prereleases are still discovered immediately.
+    if !update_available
+        && let Ok((200, rbody)) = http_get_bytes(
+            REPO_API_RELEASES_LIST,
+            "application/vnd.github+json",
+            512 * 1024,
+        )
+        && let Ok(rstr) = String::from_utf8(rbody)
+        && let Ok(Some(best)) = parse_github_releases_best(&rstr)
+        && is_newer_version(&best.clean_version, APP_VERSION)
+    {
+        update_available = true;
+        release_note = format!(
+            "New GitHub Release {} available (current {APP_VERSION})",
+            best.tag_name
+        );
+        latest_release = Some(best);
     }
 
     let mut main_commit = None;
@@ -343,8 +421,21 @@ pub fn check_github_updates(last_known_main_sha: Option<&str>) -> UpdateCheckRes
     }
 }
 
-/// Downloads a verified GitHub release installer asset safely into `%TEMP%`.
-pub fn download_update_installer(url: &str, file_name: &str) -> Result<PathBuf, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateLaunchOutcome {
+    SilentInPlaceRelaunching,
+    InteractiveLaunched,
+}
+
+/// Downloads a verified GitHub release installer asset safely into `%TEMP%` with live byte progress.
+pub fn download_update_installer_with_progress<F>(
+    url: &str,
+    file_name: &str,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
     if !is_trusted_github_asset_url(url) {
         return Err(
             "Blocked untrusted update download URL (HTTPS GitHub asset required)".to_owned(),
@@ -359,13 +450,155 @@ pub fn download_update_installer(url: &str, file_name: &str) -> Result<PathBuf, 
     } else {
         format!("AetherBrowser-Update-{clean_name}")
     };
-    let (status, bytes) = http_get_bytes(url, "application/octet-stream", 280 * 1024 * 1024)?;
+    let (status, bytes) = http_get_bytes_with_progress(
+        url,
+        "application/octet-stream",
+        512 * 1024 * 1024,
+        Some(&mut on_progress),
+    )?;
     if status != 200 || bytes.is_empty() {
         return Err(format!("Update download failed with HTTP {status}"));
     }
-    let target = std::env::temp_dir().join(final_name);
+    let target = std::env::temp_dir().join(&final_name);
     std::fs::write(&target, &bytes).map_err(|e| format!("Failed writing update file: {e}"))?;
+
+    if final_name.to_ascii_lowercase().ends_with(".zip") {
+        return extract_installer_from_zip(&target);
+    }
     Ok(target)
+}
+
+/// Downloads a verified GitHub release installer asset safely into `%TEMP%`.
+#[allow(dead_code)]
+pub fn download_update_installer(url: &str, file_name: &str) -> Result<PathBuf, String> {
+    download_update_installer_with_progress(url, file_name, |_, _| {})
+}
+
+#[cfg(target_os = "windows")]
+fn extract_installer_from_zip(zip_path: &Path) -> Result<PathBuf, String> {
+    let extract_dir = std::env::temp_dir().join("AetherBrowser-Update-Extract");
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("Failed preparing update extraction directory: {e}"))?;
+
+    let status = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
+        ])
+        .arg(zip_path)
+        .arg(&extract_dir)
+        .status()
+        .map_err(|e| format!("Failed invoking archive extractor: {e}"))?;
+    if !status.success() {
+        return Err("Failed extracting zipped update package".to_owned());
+    }
+    find_installer_binary_in_dir(&extract_dir)
+        .ok_or_else(|| "Zip release archive contained no Windows setup executable".to_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn extract_installer_from_zip(zip_path: &Path) -> Result<PathBuf, String> {
+    Ok(zip_path.to_path_buf())
+}
+
+fn find_installer_binary_in_dir(dir: &Path) -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(found) = find_installer_binary_in_dir(&p) {
+                return Some(found);
+            }
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if (name.contains("setup") || name.contains("install"))
+            && (name.ends_with(".exe") || name.ends_with(".msi"))
+        {
+            return Some(p);
+        }
+        if fallback.is_none() && (name.ends_with(".exe") || name.ends_with(".msi")) {
+            fallback = Some(p);
+        }
+    }
+    fallback
+}
+
+/// Validates and launches an Aether Browser update installer `.exe`, using silent in-place
+/// replacement + relaunch when invoked from a user-writable installed copy (`uninstall.exe` present).
+#[cfg(target_os = "windows")]
+pub fn launch_update_installer(installer_path: &Path) -> Result<UpdateLaunchOutcome, String> {
+    if !installer_path.is_file() {
+        return Err("Selected update installer does not exist".to_owned());
+    }
+    let ext = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ext != "exe" && ext != "msi" {
+        return Err("Unsupported update package format (expected .exe or .msi)".to_owned());
+    }
+
+    if ext == "exe"
+        && let Ok(cur_exe) = std::env::current_exe()
+        && let Some(cur_dir) = cur_exe.parent()
+        && cur_dir.join("uninstall.exe").is_file()
+        && is_dir_writable_by_current_process(cur_dir)
+    {
+        let dir_arg = format!("/D={}", cur_dir.to_string_lossy());
+        std::process::Command::new(installer_path)
+            .args(["/S", &dir_arg, "/LAUNCH"])
+            .spawn()
+            .map_err(|e| format!("Failed starting silent update installer: {e}"))?;
+        return Ok(UpdateLaunchOutcome::SilentInPlaceRelaunching);
+    }
+
+    if ext == "msi" {
+        std::process::Command::new("msiexec")
+            .arg("/i")
+            .arg(installer_path)
+            .spawn()
+            .map_err(|e| format!("Failed starting MSI installer: {e}"))?;
+    } else {
+        std::process::Command::new(installer_path)
+            .spawn()
+            .map_err(|e| format!("Failed starting update installer: {e}"))?;
+    }
+    Ok(UpdateLaunchOutcome::InteractiveLaunched)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn launch_update_installer(_installer_path: &Path) -> Result<UpdateLaunchOutcome, String> {
+    Err("Self-update installer execution is currently implemented for Windows".to_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn is_dir_writable_by_current_process(dir: &Path) -> bool {
+    let probe = dir.join(".aether_write_probe.tmp");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn split_https_url(url: &str) -> Result<(String, u16, String), String> {
@@ -393,12 +626,23 @@ fn split_https_url(url: &str) -> Result<(String, u16, String), String> {
 
 #[cfg(target_os = "windows")]
 fn http_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<(u16, Vec<u8>), String> {
+    http_get_bytes_with_progress(url, accept, max_bytes, None)
+}
+
+#[cfg(target_os = "windows")]
+fn http_get_bytes_with_progress(
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+    mut on_progress: Option<&mut dyn FnMut(u64, Option<u64>)>,
+) -> Result<(u16, Vec<u8>), String> {
     use core::ffi::c_void;
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts,
     };
 
     struct HandleGuard(*mut c_void);
@@ -483,8 +727,34 @@ fn http_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<(u16, Vec
             return Err("Failed reading HTTP status code".to_owned());
         }
 
-        let mut out = Vec::new();
-        let mut chunk = vec![0u8; 32 * 1024];
+        let mut content_length: u64 = 0;
+        let mut cl_len: u32 = std::mem::size_of::<u64>() as u32;
+        let total_bytes = if WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
+            std::ptr::null(),
+            (&raw mut content_length).cast(),
+            &raw mut cl_len,
+            std::ptr::null_mut(),
+        ) != 0
+            && content_length > 0
+        {
+            Some(content_length)
+        } else {
+            None
+        };
+
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(0, total_bytes);
+        }
+
+        let mut out = if let Some(tot) = total_bytes {
+            Vec::with_capacity((tot as usize).min(max_bytes))
+        } else {
+            Vec::new()
+        };
+        let mut last_reported: u64 = 0;
+        let mut chunk = vec![0u8; 64 * 1024];
         loop {
             let mut read_len: u32 = 0;
             if WinHttpReadData(
@@ -503,6 +773,21 @@ fn http_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<(u16, Vec
                 return Err("Update payload exceeded size safety limit".to_owned());
             }
             out.extend_from_slice(&chunk[..read_len as usize]);
+            if let Some(cb) = on_progress.as_deref_mut() {
+                let now_len = out.len() as u64;
+                if now_len.saturating_sub(last_reported) >= 131_072
+                    || total_bytes.is_some_and(|tot| now_len >= tot)
+                {
+                    last_reported = now_len;
+                    cb(now_len, total_bytes);
+                }
+            }
+        }
+        if let Some(cb) = on_progress {
+            let now_len = out.len() as u64;
+            if now_len != last_reported {
+                cb(now_len, total_bytes.or(Some(now_len)));
+            }
         }
         Ok((status_code as u16, out))
     }
@@ -510,6 +795,16 @@ fn http_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<(u16, Vec
 
 #[cfg(not(target_os = "windows"))]
 fn http_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<(u16, Vec<u8>), String> {
+    http_get_bytes_with_progress(url, accept, max_bytes, None)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn http_get_bytes_with_progress(
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+    mut on_progress: Option<&mut dyn FnMut(u64, Option<u64>)>,
+) -> Result<(u16, Vec<u8>), String> {
     let _ = split_https_url(url)?;
     let output = std::process::Command::new("curl")
         .args([
@@ -537,7 +832,12 @@ fn http_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<(u16, Vec
     let code = status_str
         .parse::<u16>()
         .map_err(|_| format!("Invalid HTTP status {status_str}"))?;
-    Ok((code, stdout[..pos].to_vec()))
+    let body = stdout[..pos].to_vec();
+    if let Some(cb) = on_progress.as_deref_mut() {
+        let len = body.len() as u64;
+        cb(len, Some(len));
+    }
+    Ok((code, body))
 }
 
 #[cfg(test)]
@@ -583,6 +883,39 @@ mod tests {
         assert_eq!(
             parse_github_tags_newest(tags_json, "0.1.0")?.as_deref(),
             Some("0.1.0-fix")
+        );
+
+        let releases_list_json = r#"[
+            {
+                "tag_name": "0.1.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": []
+            },
+            {
+                "tag_name": "v0.1.2-draft",
+                "draft": true,
+                "prerelease": false,
+                "assets": []
+            },
+            {
+                "tag_name": "v0.1.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": "AetherBrowser-0.1.1-win64.zip",
+                        "browser_download_url": "https://github.com/remusiasty/aether-browser/releases/download/v0.1.1/AetherBrowser-0.1.1-win64.zip"
+                    }
+                ]
+            }
+        ]"#;
+        let best = parse_github_releases_best(releases_list_json)?
+            .ok_or_else(|| "Expected best non-draft release".to_owned())?;
+        assert_eq!(best.clean_version, "0.1.1");
+        assert_eq!(
+            best.windows_installer_name.as_deref(),
+            Some("AetherBrowser-0.1.1-win64.zip")
         );
         Ok(())
     }

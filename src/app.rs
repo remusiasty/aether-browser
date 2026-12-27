@@ -60,6 +60,7 @@ const EXT_POPUP_SESSION_ID: &str = "aether-ext-popup";
 
 enum UpdaterBgMsg {
     CheckFinished(Box<UpdateCheckResult>),
+    DownloadProgress { received: u64, total: Option<u64> },
     DownloadFinished(Result<PathBuf, String>),
 }
 
@@ -292,6 +293,32 @@ impl AetherBrowserApp {
         }
     }
 
+    fn launch_and_apply_installer(&mut self, path: &std::path::Path, ctx: &mut Context) -> bool {
+        match crate::updater::launch_update_installer(path) {
+            Ok(crate::updater::UpdateLaunchOutcome::SilentInPlaceRelaunching) => {
+                self.state.updater.status_message = Some(format!(
+                    "Installing update from {} and restarting Aether…",
+                    path.display()
+                ));
+                self.show_toast("Installing update and restarting Aether…", ctx);
+                self.shutdown();
+                ctx.close_window();
+                true
+            }
+            Ok(crate::updater::UpdateLaunchOutcome::InteractiveLaunched) => {
+                self.state.updater.status_message =
+                    Some(format!("Update installer launched from {}", path.display()));
+                self.show_toast("Update installer launched cleanly", ctx);
+                false
+            }
+            Err(err) => {
+                self.state.updater.status_message = Some(err.clone());
+                self.show_toast(err, ctx);
+                false
+            }
+        }
+    }
+
     fn drain_engine_and_frames(&mut self, ctx: &mut Context) {
         while let Ok(event) = self.ui_event_rx.try_recv() {
             self.handle_engine_event(event, ctx);
@@ -306,9 +333,12 @@ impl AetherBrowserApp {
                         self.state.config.updater.last_known_main_sha = Some(c.sha.clone());
                     }
                     self.state.updater.status_message = if res.update_available {
-                        res.latest_release
-                            .as_ref()
-                            .map(|r| format!("Update available: {}", r.tag_name))
+                        res.latest_release.as_ref().map(|r| {
+                            format!(
+                                "Update available: {} — open Settings → About & Updates to install",
+                                r.tag_name
+                            )
+                        })
                     } else if let Some(ref c) = res.main_commit
                         && (c.changed_vs_last || c.changed_vs_build)
                     {
@@ -324,31 +354,20 @@ impl AetherBrowserApp {
                     self.state.updater.result = Some(res);
                     self.save_config_now();
                 }
+                UpdaterBgMsg::DownloadProgress { received, total } => {
+                    self.state.updater.download_progress = Some((received, total));
+                }
                 UpdaterBgMsg::DownloadFinished(Ok(path)) => {
                     self.state.updater.downloading = false;
-                    self.state.updater.status_message =
-                        Some(format!("Downloaded update installer to {}", path.display()));
+                    self.state.updater.download_progress = None;
                     self.state.updater.downloaded_installer = Some(path.clone());
-                    let installed_dir = std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-                        .filter(|d| d.join("uninstall.exe").is_file());
-                    if let Some(dir) = installed_dir {
-                        let _ = std::process::Command::new(&path)
-                            .arg("/S")
-                            .arg(format!("/D={}", dir.display()))
-                            .arg("/LAUNCH")
-                            .spawn();
-                        self.show_toast("Installing update and restarting Aether…", ctx);
-                        self.shutdown();
-                        ctx.close_window();
+                    if self.launch_and_apply_installer(&path, ctx) {
                         return;
                     }
-                    let _ = std::process::Command::new(&path).spawn();
-                    self.show_toast("Update installer launched cleanly", ctx);
                 }
                 UpdaterBgMsg::DownloadFinished(Err(err)) => {
                     self.state.updater.downloading = false;
+                    self.state.updater.download_progress = None;
                     self.state.updater.status_message = Some(err.clone());
                     self.show_toast(err, ctx);
                 }
@@ -2589,7 +2608,15 @@ impl AetherBrowserApp {
                 }
             }
             AppCommand::DownloadAndInstallUpdate => {
-                if !self.state.updater.downloading
+                if let Some(existing) = self
+                    .state
+                    .updater
+                    .downloaded_installer
+                    .clone()
+                    .filter(|p| p.is_file())
+                {
+                    let _ = self.launch_and_apply_installer(&existing, ctx);
+                } else if !self.state.updater.downloading
                     && let Some(rel) = self
                         .state
                         .updater
@@ -2603,14 +2630,26 @@ impl AetherBrowserApp {
                         .clone()
                         .unwrap_or_else(|| "AetherBrowserSetup-update.exe".to_owned());
                     self.state.updater.downloading = true;
+                    self.state.updater.download_progress = Some((0, None));
                     self.state.updater.status_message = Some(format!("Downloading {file_name}…"));
                     let tx = self.updater_tx.clone();
                     let waker_arc = Arc::clone(&self.ui_waker);
                     let _ = std::thread::Builder::new()
                         .name("aether-update-dl".to_owned())
                         .spawn(move || {
-                            let res =
-                                crate::updater::download_update_installer(&dl_url, &file_name);
+                            let res = crate::updater::download_update_installer_with_progress(
+                                &dl_url,
+                                &file_name,
+                                |received, total| {
+                                    let _ =
+                                        tx.send(UpdaterBgMsg::DownloadProgress { received, total });
+                                    if let Ok(guard) = waker_arc.lock()
+                                        && let Some(ref w) = *guard
+                                    {
+                                        w.wake();
+                                    }
+                                },
+                            );
                             let _ = tx.send(UpdaterBgMsg::DownloadFinished(res));
                             if let Ok(guard) = waker_arc.lock()
                                 && let Some(ref w) = *guard
@@ -2618,6 +2657,16 @@ impl AetherBrowserApp {
                                 w.wake();
                             }
                         });
+                }
+            }
+            AppCommand::InstallUpdateFromFile => {
+                if !self.state.updater.downloading {
+                    let initial_dir = Some(self.state.config.downloads.default_dir.as_path())
+                        .filter(|p| p.is_dir());
+                    if let Some(path) = crate::platform::pick_update_installer_file(initial_dir) {
+                        self.state.updater.downloaded_installer = Some(path.clone());
+                        let _ = self.launch_and_apply_installer(&path, ctx);
+                    }
                 }
             }
             AppCommand::SetAutoCheckUpdates(enabled) => {

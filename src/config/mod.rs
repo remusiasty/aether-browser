@@ -9,17 +9,17 @@ pub enum AppearanceMode {
     Dark,
     Light,
     Glass,
-    /// `[exp]` Experimental System-matched theme with subtle Gaussian wallpaper blur through panels.
+    /// System-matched theme with subtle Gaussian wallpaper blur through panels.
     #[default]
     DefaultExp,
-    /// `[exp]` Experimental Dark theme with subtle Gaussian wallpaper blur through panels.
+    /// Dark theme with subtle Gaussian wallpaper blur through panels.
     DarkExp,
-    /// `[exp]` Experimental Light theme with subtle Gaussian wallpaper blur through panels.
+    /// Light theme with subtle Gaussian wallpaper blur through panels.
     LightExp,
 }
 
 impl AppearanceMode {
-    /// Returns `true` for the experimental blurred-wallpaper themes awaiting user approval (`[exp]`).
+    /// Returns `true` for the blurred-wallpaper System/Dark/Light themes.
     pub fn is_experimental(self) -> bool {
         matches!(self, Self::DefaultExp | Self::DarkExp | Self::LightExp)
     }

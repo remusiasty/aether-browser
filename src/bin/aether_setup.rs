@@ -49,13 +49,6 @@ fn run_windows_setup() -> Result<(), String> {
     let total_raw_bytes: u64 = manifest.iter().map(|m| m.uncompressed_len).sum();
     let est_kb = ((total_raw_bytes / 1024).max(1)) as u32;
 
-    if launch_after {
-        let exe_path = install_dir.join("aether-browser.exe");
-        if exe_path.is_file() {
-            let _ = std::process::Command::new(&exe_path).spawn();
-        }
-    }
-
     if !silent {
         let prompt = format!(
             "Install {APP_NAME} v{APP_VERSION}?\n\n\

@@ -190,7 +190,6 @@ pub fn render_onboarding_studio(
 
 fn render_step_theme(ui: &mut Ui, state: &AppState, commands: &mut Vec<AppCommand>) {
     let cur = state.config.appearance_mode;
-    let use_exp = cur.is_experimental();
     let sys_dark = detect_system_dark_theme();
     let dark_outer = Color::rgb(0.03, 0.035, 0.048);
     let dark_card = Color::rgb(0.12, 0.135, 0.17);
@@ -200,43 +199,31 @@ fn render_step_theme(ui: &mut Ui, state: &AppState, commands: &mut Vec<AppComman
     ui.grid(4, 12.0, |ui, col| {
         let (mode, title, desc, bg_preview, card_preview, has_wall_blur, is_glass) = match col {
             0 => (
-                if use_exp {
-                    AppearanceMode::DefaultExp
-                } else {
-                    AppearanceMode::Default
-                },
+                AppearanceMode::DefaultExp,
                 "Match System",
                 "Follows OS Dark/Light",
                 // Identical palette to Obsidian Dark / Daylight Crisp so thumbnails never mismatch.
                 if sys_dark { dark_outer } else { light_outer },
                 if sys_dark { dark_card } else { light_card },
-                use_exp,
+                true,
                 false,
             ),
             1 => (
-                if use_exp {
-                    AppearanceMode::DarkExp
-                } else {
-                    AppearanceMode::Dark
-                },
+                AppearanceMode::DarkExp,
                 "Obsidian Dark",
                 "High-contrast midnight",
                 dark_outer,
                 dark_card,
-                use_exp,
+                true,
                 false,
             ),
             2 => (
-                if use_exp {
-                    AppearanceMode::LightExp
-                } else {
-                    AppearanceMode::Light
-                },
+                AppearanceMode::LightExp,
                 "Daylight Crisp",
                 "Clean bright surfaces",
                 light_outer,
                 light_card,
-                use_exp,
+                true,
                 false,
             ),
             _ => (
@@ -249,12 +236,7 @@ fn render_step_theme(ui: &mut Ui, state: &AppState, commands: &mut Vec<AppComman
                 true,
             ),
         };
-        let selected = match col {
-            0 => matches!(cur, AppearanceMode::Default | AppearanceMode::DefaultExp),
-            1 => matches!(cur, AppearanceMode::Dark | AppearanceMode::DarkExp),
-            2 => matches!(cur, AppearanceMode::Light | AppearanceMode::LightExp),
-            _ => cur == AppearanceMode::Glass,
-        };
+        let selected = cur == mode;
         render_style_preview_card(
             ui,
             mode,
@@ -292,46 +274,25 @@ fn render_step_theme(ui: &mut Ui, state: &AppState, commands: &mut Vec<AppComman
         });
     } else {
         ui.horizontal(|ui| {
-            ui.strong("Panel Backdrop:");
-            ui.caption(match cur {
-                AppearanceMode::Default | AppearanceMode::DefaultExp => {
-                    if sys_dark {
-                        "Windows Dark Mode detected."
-                    } else {
-                        "Windows Light Mode detected."
-                    }
-                }
-                _ => "Wallpaper Blur blends your desktop cleanly behind panels.",
+            ui.spacing = 8.0;
+            ui.caption(if sys_dark {
+                "Windows Dark Mode detected • Panels subtly blur your wallpaper by default."
+            } else {
+                "Windows Light Mode detected • Panels subtly blur your wallpaper by default."
             });
             ui.spacer();
-            let mut exp_idx = if use_exp { 1 } else { 0 };
-            if ui
-                .add(
-                    Segmented::new(&mut exp_idx, &["Classic Solid", "Wallpaper Blur (Main)"])
-                        .width(340.0),
-                )
-                .changed()
-            {
-                let next_mode = match (cur, exp_idx == 1) {
-                    (AppearanceMode::Default | AppearanceMode::DefaultExp, true) => {
-                        AppearanceMode::DefaultExp
-                    }
-                    (AppearanceMode::Default | AppearanceMode::DefaultExp, false) => {
-                        AppearanceMode::Default
-                    }
-                    (AppearanceMode::Dark | AppearanceMode::DarkExp, true) => {
-                        AppearanceMode::DarkExp
-                    }
-                    (AppearanceMode::Dark | AppearanceMode::DarkExp, false) => AppearanceMode::Dark,
-                    (AppearanceMode::Light | AppearanceMode::LightExp, true) => {
-                        AppearanceMode::LightExp
-                    }
-                    (AppearanceMode::Light | AppearanceMode::LightExp, false) => {
-                        AppearanceMode::Light
-                    }
-                    (other, _) => other,
-                };
-                commands.push(AppCommand::SetAppearanceMode(next_mode));
+            ui.caption("Classic Solid:");
+            for (lbl, solid_mode) in [
+                ("Dark Solid", AppearanceMode::Dark),
+                ("Light Solid", AppearanceMode::Light),
+            ] {
+                let mut btn = Button::new(lbl).small().static_press();
+                if cur == solid_mode {
+                    btn = btn.prominent();
+                }
+                if ui.add(btn).clicked {
+                    commands.push(AppCommand::SetAppearanceMode(solid_mode));
+                }
             }
         });
     }

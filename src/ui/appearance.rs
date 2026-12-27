@@ -371,7 +371,7 @@ impl BackdropRenderer {
                     };
                     ctx.background()
                         .image(draw_rect, 0.0, img, padded_uv, Color::WHITE);
-                    // [exp] Darker toning veil over raw wallpaper on DarkExp so blurred obsidian stays deep charcoal.
+                    // Darker toning veil over raw wallpaper on DarkExp so blurred obsidian stays deep charcoal.
                     if resolved == AppearanceMode::DarkExp {
                         ctx.background().fill(
                             draw_rect,
@@ -422,7 +422,7 @@ pub fn sync_theme_to_glass(
     // Keep non-Liquid-Glass panels locked to the selected dark/light theme instead of flipping brightness.
     ctx.theme.adaptive = effective == AppearanceMode::Glass;
 
-    // [exp] Experimental blurred-wallpaper themes: clean Gaussian blur through panels without edge refraction.
+    // Blurred-wallpaper System/Dark/Light themes: clean Gaussian blur through panels without edge refraction.
     if matches!(
         effective,
         AppearanceMode::DarkExp | AppearanceMode::LightExp

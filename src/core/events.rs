@@ -271,5 +271,6 @@ pub enum AppCommand {
     ResetBrowserFirstLaunch,
     CheckForUpdates,
     DownloadAndInstallUpdate,
+    InstallUpdateFromFile,
     SetAutoCheckUpdates(bool),
 }
