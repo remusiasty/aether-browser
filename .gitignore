@@ -1,0 +1,34 @@
+# Build & packaging outputs
+**/target/
+/dist/
+/installer-out/
+/release/
+
+# Local Gecko source & object trees (built separately or fetched as runtime)
+/engine/gecko-src/
+/engine/obj-*/
+/engine/downloads/
+/engine/runtime/
+
+# Windows linker / debug artifacts
+**/*.pdb
+**/*.ilk
+**/*.exp
+**/*.lib
+**/*.iobj
+**/*.ipdb
+
+# Local browser state, databases, caches & logs
+.aether-data/
+**/*.sqlite
+**/*.sqlite-*
+**/*.db
+**/*.log
+/screenshots/
+
+# OS & Editor noise
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

@@ -1,0 +1,67 @@
+[package]
+name = "aether-browser"
+version = "0.1.0"
+edition = "2024"
+authors = ["remusiasty"]
+repository = "https://github.com/remusiasty/aether-browser"
+description = "Cross-platform desktop web browser written primarily in Rust and powered by Mozilla Gecko"
+license = "MPL-2.0"
+default-run = "aether-browser"
+
+[[bin]]
+name = "aether-browser"
+path = "src/main.rs"
+
+[[bin]]
+name = "aether-setup"
+path = "src/bin/aether_setup.rs"
+
+[[bin]]
+name = "aether-uninstall"
+path = "src/bin/aether_uninstall.rs"
+
+[[bin]]
+name = "aether-packager"
+path = "src/bin/aether_packager.rs"
+
+[dependencies]
+anyhow = "1.0"
+flate2 = "1.1"
+thiserror = "2.0"
+rust-glass = { path = "vendor/rust-glass" }
+image = { version = "0.25.10", default-features = false, features = ["png", "ico", "jpeg", "webp"] }
+rfd = "0.17.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "sync", "time", "io-util", "process", "macros", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

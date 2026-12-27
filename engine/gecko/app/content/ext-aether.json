@@ -1,0 +1,81 @@
+{
+  "bookmarks": {
+    "url": "chrome://aetherhost/content/ext-aether-bookmarks.js",
+    "schema": "chrome://aetherhost/content/schemas/bookmarks.json",
+    "scopes": ["addon_parent"],
+    "paths": [["bookmarks"]]
+  },
+  "browserAction": {
+    "url": "chrome://aetherhost/content/ext-aether-action.js",
+    "schema": "chrome://extensions/content/schemas/browser_action.json",
+    "scopes": ["addon_parent"],
+    "events": ["update", "uninstall", "disable"],
+    "manifest": ["browser_action", "action"],
+    "paths": [["browserAction"], ["action"]]
+  },
+  "commands": {
+    "url": "chrome://aetherhost/content/ext-aether-commands.js",
+    "schema": "chrome://aetherhost/content/schemas/commands.json",
+    "scopes": ["addon_parent"],
+    "events": ["uninstall"],
+    "manifest": ["commands"],
+    "paths": [["commands"]]
+  },
+  "history": {
+    "url": "chrome://aetherhost/content/ext-aether-history.js",
+    "schema": "chrome://aetherhost/content/schemas/history.json",
+    "scopes": ["addon_parent"],
+    "paths": [["history"]]
+  },
+  "menusChild": {
+    "schema": "chrome://aetherhost/content/schemas/menus_child.json",
+    "scopes": ["addon_child", "content_child", "devtools_child"]
+  },
+  "menusInternal": {
+    "url": "chrome://aetherhost/content/ext-aether-menus.js",
+    "schema": "chrome://aetherhost/content/schemas/menus.json",
+    "scopes": ["addon_parent"],
+    "permissions": ["menus", "contextMenus"],
+    "paths": [["contextMenus"], ["menus"], ["menusInternal"]]
+  },
+  "pageAction": {
+    "url": "chrome://aetherhost/content/ext-aether-page-action.js",
+    "schema": "chrome://extensions/content/schemas/page_action.json",
+    "scopes": ["addon_parent"],
+    "events": ["update", "uninstall", "disable"],
+    "manifest": ["page_action"],
+    "paths": [["pageAction"]]
+  },
+  "search": {
+    "url": "chrome://aetherhost/content/ext-aether-search.js",
+    "schema": "chrome://aetherhost/content/schemas/search.json",
+    "scopes": ["addon_parent"],
+    "paths": [["search"]]
+  },
+  "sessions": {
+    "url": "chrome://aetherhost/content/ext-aether-sessions.js",
+    "schema": "chrome://aetherhost/content/schemas/sessions.json",
+    "scopes": ["addon_parent"],
+    "paths": [["sessions"]]
+  },
+  "sidebarAction": {
+    "url": "chrome://aetherhost/content/ext-aether-sidebar.js",
+    "schema": "chrome://aetherhost/content/schemas/sidebar_action.json",
+    "scopes": ["addon_parent"],
+    "events": ["uninstall"],
+    "manifest": ["sidebar_action"],
+    "paths": [["sidebarAction"]]
+  },
+  "tabs": {
+    "url": "chrome://aetherhost/content/ext-aether-tabs.js",
+    "schema": "chrome://aetherhost/content/schemas/tabs.json",
+    "scopes": ["addon_parent"],
+    "paths": [["tabs"]]
+  },
+  "windows": {
+    "url": "chrome://aetherhost/content/ext-aether-windows.js",
+    "schema": "chrome://aetherhost/content/schemas/windows.json",
+    "scopes": ["addon_parent"],
+    "paths": [["windows"]]
+  }
+}

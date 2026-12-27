@@ -1,0 +1,859 @@
+use crate::config::{AppearanceMode, BackdropKind, GlassSettings};
+use crate::platform::{app_data_dir, current_desktop_wallpaper_path, detect_system_dark_theme};
+use rust_glass::material::Material;
+use rust_glass::paint::ImageId;
+use rust_glass::prelude::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+const WALLPAPER_CACHE_MAGIC: &[u8; 8] = b"AETHWP02";
+
+#[derive(Debug, Clone, PartialEq)]
+struct BackdropCacheKey {
+    kind: BackdropKind,
+    custom_path: Option<String>,
+    gradient_colors: Vec<String>,
+    gradient_angle_bits: u32,
+    gradient_grain_bits: u32,
+}
+
+impl BackdropCacheKey {
+    fn from_glass(glass: &GlassSettings) -> Self {
+        Self {
+            kind: glass.backdrop_kind,
+            custom_path: glass.custom_wallpaper_path.clone(),
+            gradient_colors: glass.gradient_colors.clone(),
+            gradient_angle_bits: glass.gradient_angle_deg.to_bits(),
+            gradient_grain_bits: glass.gradient_grain.to_bits(),
+        }
+    }
+}
+
+struct DecodedBackdrop {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+}
+
+struct WallpaperJob {
+    done: AtomicBool,
+    result: Mutex<Option<DecodedBackdrop>>,
+}
+
+/// Extract a representative vibrant accent `#RRGGBB` directly from a custom wallpaper image file.
+pub fn extract_dominant_accent_from_image(path: &Path) -> Option<String> {
+    let img = image::open(path).ok()?;
+    let small = img.thumbnail(64, 64).to_rgba8();
+    let mut best_col = Color::rgb(0.28, 0.56, 0.96);
+    let mut best_score = 0.0f32;
+    let mut sum_r = 0.0f32;
+    let mut sum_g = 0.0f32;
+    let mut sum_b = 0.0f32;
+    let mut count = 0.0f32;
+
+    for px in small.pixels() {
+        let r = f32::from(px[0]) / 255.0;
+        let g = f32::from(px[1]) / 255.0;
+        let b = f32::from(px[2]) / 255.0;
+        sum_r += r;
+        sum_g += g;
+        sum_b += b;
+        count += 1.0;
+
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let sat = if max_c > 0.001 {
+            (max_c - min_c) / max_c
+        } else {
+            0.0
+        };
+        if sat > 0.22 && max_c > 0.22 && max_c < 0.96 {
+            let score = sat * (0.4 + 0.6 * max_c);
+            if score > best_score {
+                best_score = score;
+                best_col = Color::rgb(r, g, b);
+            }
+        }
+    }
+    if best_score < 0.12 && count > 0.0 {
+        best_col = Color::rgb(
+            (sum_r / count).clamp(0.2, 0.85),
+            (sum_g / count).clamp(0.2, 0.85),
+            (sum_b / count).clamp(0.2, 0.85),
+        );
+    }
+    Some(color_to_hex(best_col))
+}
+
+/// Parse `#RRGGBB` or `RRGGBB` into a `rust_glass::Color`.
+pub fn parse_hex_color(raw: &str) -> Option<Color> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
+    Some(Color::rgb(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    ))
+}
+
+/// Format a `rust_glass::Color` into `#RRGGBB`.
+pub fn color_to_hex(c: Color) -> String {
+    let [r, g, b, _] = c.to_array();
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02X}{:02X}{:02X}", byte(r), byte(g), byte(b))
+}
+
+/// Resolves `AppearanceMode::Default` and `AppearanceMode::DefaultExp` cleanly into concrete
+/// Dark/Light variants based on OS preference so System Default shares identical surface tokens.
+pub fn resolved_mode(mode: AppearanceMode) -> AppearanceMode {
+    match mode {
+        AppearanceMode::Default => {
+            if detect_system_dark_theme() {
+                AppearanceMode::Dark
+            } else {
+                AppearanceMode::Light
+            }
+        }
+        AppearanceMode::DefaultExp => {
+            if detect_system_dark_theme() {
+                AppearanceMode::DarkExp
+            } else {
+                AppearanceMode::LightExp
+            }
+        }
+        other => other,
+    }
+}
+
+/// Returns `true` when the resolved mode uses dark foreground/background styling.
+pub fn is_dark_appearance(mode: AppearanceMode) -> bool {
+    matches!(
+        resolved_mode(mode),
+        AppearanceMode::Dark | AppearanceMode::DarkExp | AppearanceMode::Glass
+    )
+}
+
+/// Manages the cached GPU backdrop texture behind `rust-glass` optical surfaces.
+pub struct BackdropRenderer {
+    active_key: Option<BackdropCacheKey>,
+    using_placeholder: bool,
+    image: Option<ImageId>,
+    aspect: f32,
+    cached_wallpaper: Option<DecodedBackdrop>,
+    wallpaper_job: Arc<WallpaperJob>,
+    custom_cache: Option<(String, DecodedBackdrop)>,
+}
+
+impl Default for BackdropRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackdropRenderer {
+    pub fn new() -> Self {
+        let wall_path = current_desktop_wallpaper_path();
+        let cached_wallpaper = wall_path.as_deref().and_then(read_wallpaper_disk_cache);
+        let job = Arc::new(WallpaperJob {
+            done: AtomicBool::new(cached_wallpaper.is_some()),
+            result: Mutex::new(None),
+        });
+        if cached_wallpaper.is_none() {
+            let job_bg = Arc::clone(&job);
+            let _ = std::thread::Builder::new()
+                .name("aether-wallpaper-loader".to_owned())
+                .spawn(move || {
+                    let decoded = wall_path
+                        .and_then(|p| {
+                            let res = load_scaled_wallpaper(&p, 960, 600);
+                            if let Some((w, h, ref rgba)) = res {
+                                write_wallpaper_disk_cache(&p, w, h, rgba);
+                            }
+                            res
+                        })
+                        .map(|(w, h, rgba)| DecodedBackdrop { w, h, rgba });
+                    if let Ok(mut slot) = job_bg.result.lock() {
+                        *slot = decoded;
+                    }
+                    job_bg.done.store(true, Ordering::Release);
+                });
+        }
+
+        Self {
+            active_key: None,
+            using_placeholder: false,
+            image: None,
+            aspect: 16.0 / 10.0,
+            cached_wallpaper,
+            wallpaper_job: job,
+            custom_cache: None,
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.image = None;
+        self.active_key = None;
+        self.using_placeholder = false;
+    }
+
+    fn take_preloaded_wallpaper(&mut self) -> (bool, Option<&DecodedBackdrop>) {
+        if self.cached_wallpaper.is_some() {
+            return (true, self.cached_wallpaper.as_ref());
+        }
+        if !self.wallpaper_job.done.load(Ordering::Acquire) {
+            return (false, None);
+        }
+        if let Ok(mut slot) = self.wallpaper_job.result.lock()
+            && let Some(decoded) = slot.take()
+        {
+            self.cached_wallpaper = Some(decoded);
+        }
+        (true, self.cached_wallpaper.as_ref())
+    }
+
+    fn ensure_backdrop(&mut self, ctx: &mut Context, glass: &GlassSettings) {
+        let key = BackdropCacheKey::from_glass(glass);
+        let needs_swap = match glass.backdrop_kind {
+            BackdropKind::SystemWallpaper => {
+                if self.using_placeholder && self.wallpaper_job.done.load(Ordering::Acquire) {
+                    true
+                } else {
+                    self.image.is_none() || self.active_key.as_ref() != Some(&key)
+                }
+            }
+            _ => self.image.is_none() || self.active_key.as_ref() != Some(&key),
+        };
+        if !needs_swap {
+            if self.using_placeholder && glass.backdrop_kind == BackdropKind::SystemWallpaper {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            return;
+        }
+
+        let (w, h, rgba, placeholder) = match glass.backdrop_kind {
+            BackdropKind::SystemWallpaper => {
+                let (done, maybe) = self.take_preloaded_wallpaper();
+                if let Some(d) = maybe {
+                    (d.w, d.h, d.rgba.clone(), false)
+                } else if done {
+                    let (w, h, rgba) =
+                        generate_preset_backdrop(288, 180, BackdropKind::NordicBorealis);
+                    (w, h, rgba, false)
+                } else {
+                    let (w, h, rgba) =
+                        generate_preset_backdrop(240, 150, BackdropKind::NordicBorealis);
+                    (w, h, rgba, true)
+                }
+            }
+            BackdropKind::CustomImage => {
+                if let Some(path_str) = glass.custom_wallpaper_path.as_deref() {
+                    let cached_hit = self
+                        .custom_cache
+                        .as_ref()
+                        .filter(|(p, _)| p == path_str)
+                        .map(|(_, d)| (d.w, d.h, d.rgba.clone()));
+                    if let Some((w, h, rgba)) = cached_hit {
+                        (w, h, rgba, false)
+                    } else if let Some((w, h, rgba)) =
+                        load_scaled_wallpaper(&PathBuf::from(path_str), 960, 600)
+                    {
+                        self.custom_cache = Some((
+                            path_str.to_owned(),
+                            DecodedBackdrop {
+                                w,
+                                h,
+                                rgba: rgba.clone(),
+                            },
+                        ));
+                        (w, h, rgba, false)
+                    } else {
+                        let (w, h, rgba) =
+                            generate_preset_backdrop(288, 180, BackdropKind::DeepOcean);
+                        (w, h, rgba, false)
+                    }
+                } else {
+                    let (w, h, rgba) = generate_preset_backdrop(288, 180, BackdropKind::DeepOcean);
+                    (w, h, rgba, false)
+                }
+            }
+            BackdropKind::CustomGradient => {
+                let (w, h, rgba) = generate_custom_gradient(
+                    288,
+                    180,
+                    &glass.gradient_colors,
+                    glass.gradient_angle_deg,
+                    glass.gradient_grain,
+                );
+                (w, h, rgba, false)
+            }
+            preset => {
+                let (w, h, rgba) = generate_preset_backdrop(288, 180, preset);
+                (w, h, rgba, false)
+            }
+        };
+
+        self.aspect = (w as f32) / (h.max(1) as f32);
+        let img_id = match self.image {
+            Some(id) => id,
+            None => {
+                let id = ctx.alloc_image();
+                self.image = Some(id);
+                id
+            }
+        };
+        // Stream RGBA directly in-place: zero texture reallocation & zero CPU mipmap churn.
+        ctx.update_image_rgba(img_id, w, h, rgba);
+        self.active_key = Some(key);
+        self.using_placeholder = placeholder;
+        if placeholder {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    pub fn paint_background(
+        &mut self,
+        ctx: &mut Context,
+        mode: AppearanceMode,
+        glass: &GlassSettings,
+    ) {
+        let resolved = resolved_mode(mode);
+        let solid_color = match resolved {
+            AppearanceMode::Dark => Color::rgb(0.025, 0.028, 0.036),
+            AppearanceMode::Light => Color::rgb(0.92, 0.935, 0.96),
+            AppearanceMode::Glass | AppearanceMode::DarkExp | AppearanceMode::LightExp
+                if glass.reduced_transparency || glass.low_end_mode =>
+            {
+                if resolved == AppearanceMode::LightExp {
+                    Color::rgb(0.92, 0.935, 0.96)
+                } else {
+                    Color::rgb(0.05, 0.058, 0.08)
+                }
+            }
+            AppearanceMode::Glass
+            | AppearanceMode::Default
+            | AppearanceMode::DefaultExp
+            | AppearanceMode::DarkExp
+            | AppearanceMode::LightExp => {
+                ctx.clear_color = if resolved == AppearanceMode::LightExp {
+                    Color::rgb(0.88, 0.90, 0.94)
+                } else {
+                    Color::rgb(0.04, 0.05, 0.075)
+                };
+                self.ensure_backdrop(ctx, glass);
+                if let Some(img) = self.image {
+                    let size = ctx.screen.size();
+                    let view_aspect = size.x / size.y.max(1.0);
+                    let (u, v) = if view_aspect > self.aspect {
+                        (1.0, self.aspect / view_aspect)
+                    } else {
+                        (view_aspect / self.aspect, 1.0)
+                    };
+                    let uv = Rect::from_center_size(vec2(0.5, 0.5), vec2(u, v));
+                    let border = vec2(64.0, 64.0);
+                    let draw_rect = Rect {
+                        min: ctx.screen.min,
+                        max: ctx.screen.max + border,
+                    };
+                    let grow = vec2(
+                        uv.width() * border.x / size.x.max(1.0),
+                        uv.height() * border.y / size.y.max(1.0),
+                    );
+                    let padded_uv = Rect {
+                        min: uv.min,
+                        max: uv.max + grow,
+                    };
+                    ctx.background()
+                        .image(draw_rect, 0.0, img, padded_uv, Color::WHITE);
+                    // [exp] Darker toning veil over raw wallpaper on DarkExp so blurred obsidian stays deep charcoal.
+                    if resolved == AppearanceMode::DarkExp {
+                        ctx.background().fill(
+                            draw_rect,
+                            0.0,
+                            Color::rgba(0.015, 0.018, 0.030, 0.48),
+                        );
+                    } else if resolved == AppearanceMode::LightExp {
+                        ctx.background()
+                            .fill(draw_rect, 0.0, Color::rgba(0.95, 0.96, 0.98, 0.42));
+                    }
+                }
+                return;
+            }
+        };
+
+        ctx.clear_color = solid_color;
+        let full = ctx.screen.expand(64.0);
+        ctx.background().fill(full, 0.0, solid_color);
+    }
+}
+
+/// Synchronize `rust_glass::Theme` optical glass parameters with clean edge & text contrast.
+pub fn sync_theme_to_glass(
+    ctx: &mut Context,
+    mode: AppearanceMode,
+    glass: &GlassSettings,
+    specular_refraction: bool,
+) {
+    let g = glass.normalized();
+    let effective = resolved_mode(mode);
+    let dark = effective != AppearanceMode::Light && effective != AppearanceMode::LightExp;
+    ctx.theme.dark = dark;
+    let default_accent = if !dark {
+        Color::rgb(0.14, 0.42, 0.90)
+    } else {
+        Color::rgb(0.32, 0.58, 0.98)
+    };
+    ctx.theme.accent = g
+        .accent_hex
+        .as_deref()
+        .and_then(parse_hex_color)
+        .unwrap_or(default_accent);
+    ctx.theme.reduce_motion = false;
+    ctx.theme.increase_contrast = true;
+    ctx.theme.body_size = 14.5;
+    ctx.theme.caption_size = 12.5;
+    ctx.theme.title_size = 24.0;
+    // Keep non-Liquid-Glass panels locked to the selected dark/light theme instead of flipping brightness.
+    ctx.theme.adaptive = effective == AppearanceMode::Glass;
+
+    // [exp] Experimental blurred-wallpaper themes: clean Gaussian blur through panels without edge refraction.
+    if matches!(
+        effective,
+        AppearanceMode::DarkExp | AppearanceMode::LightExp
+    ) && !g.reduced_transparency
+        && !g.low_end_mode
+    {
+        ctx.theme.reduce_transparency = false;
+        let frosted = g.blur_strength.clamp(0.15, 1.0);
+        let blur_px = 14.0 + frosted * 14.0;
+        ctx.theme.glass_tint = if dark { 0.82 } else { 0.72 };
+        let exp_range_dark = (0.042, 0.155);
+        let exp_range_light = (0.64, 0.92);
+        let exp_tint = if dark {
+            Some(Color::rgba(0.02, 0.026, 0.044, 0.52))
+        } else {
+            None
+        };
+        ctx.theme.regular = Material {
+            refraction: 0.0,
+            depth: 0.0,
+            outer_refraction: 0.0,
+            outer_depth: 0.0,
+            pinch: 0.0,
+            dispersion: 0.0,
+            blur: blur_px * 0.82,
+            dark_range: exp_range_dark,
+            light_range: exp_range_light,
+            range_slope: (0.34, 0.90),
+            dark_edge: 0.0,
+            edge_sides: 0.0,
+            rim: if dark { 0.10 } else { 0.14 },
+            rim_base: if dark { 0.22 } else { 0.45 },
+            light_spill: 0.0,
+            inner_glow: if dark { 0.03 } else { 0.06 },
+            inner_shadow: 0.0,
+            tint: exp_tint,
+            tint_follow: 0.25,
+            ..Material::REGULAR
+        };
+        ctx.theme.thick = Material {
+            refraction: 0.0,
+            depth: 0.0,
+            outer_refraction: 0.0,
+            outer_depth: 0.0,
+            pinch: 0.0,
+            dispersion: 0.0,
+            blur: blur_px,
+            dark_range: exp_range_dark,
+            light_range: exp_range_light,
+            range_slope: (0.34, 0.90),
+            dark_edge: 0.0,
+            edge_sides: 0.0,
+            rim: if dark { 0.12 } else { 0.16 },
+            rim_base: if dark { 0.25 } else { 0.48 },
+            light_spill: 0.0,
+            inner_glow: if dark { 0.04 } else { 0.08 },
+            inner_shadow: 0.0,
+            shadow: 0.20,
+            tint: exp_tint,
+            tint_follow: 0.25,
+            ..Material::THICK
+        };
+        return;
+    }
+
+    if !effective.uses_blurred_wallpaper() || g.reduced_transparency || g.low_end_mode {
+        ctx.theme.reduce_transparency = true;
+        ctx.theme.glass_tint = 0.94;
+        // Zero optical rim refraction/pinch on opaque themes so panel edges stay crisp and uniform.
+        ctx.theme.regular = Material {
+            refraction: 0.0,
+            depth: 0.0,
+            outer_refraction: 0.0,
+            outer_depth: 0.0,
+            pinch: 0.0,
+            dispersion: 0.0,
+            blur: 0.0,
+            dark_edge: 0.0,
+            edge_sides: 0.0,
+            rim: 0.16,
+            rim_base: 0.5,
+            inner_glow: 0.0,
+            inner_shadow: 0.0,
+            ..Material::REGULAR
+        };
+        ctx.theme.thick = Material {
+            refraction: 0.0,
+            depth: 0.0,
+            outer_refraction: 0.0,
+            outer_depth: 0.0,
+            pinch: 0.0,
+            dispersion: 0.0,
+            blur: 0.0,
+            dark_edge: 0.0,
+            edge_sides: 0.0,
+            rim: 0.18,
+            rim_base: 0.5,
+            inner_glow: 0.0,
+            inner_shadow: 0.0,
+            ..Material::THICK
+        };
+        return;
+    }
+
+    ctx.theme.reduce_transparency = false;
+    // Tint controls veil milkyness; Frosted controls blur; Refraction/Edge controls optical bend.
+    let opacity = g.opacity_percent();
+    let frosted = g.blur_strength;
+    let tint = g.intensity;
+    let edge_refract = g.reflection_intensity;
+
+    ctx.theme.glass_tint = (0.14 + tint * 0.56 + opacity * 0.24).clamp(0.14, 0.92);
+
+    // At 0% Frosted -> pure Liquid Glass crystal clarity (~0.6px blur, vivid edge refraction).
+    // At 100% Frosted -> heavy matte frosted diffusion (~20px blur).
+    let blur_px = 0.6 + frosted * frosted * 19.4;
+    let refraction_px = 14.0 + edge_refract * 24.0 * (1.0 - frosted * 0.35);
+    let depth_px = 12.0 + edge_refract * 16.0;
+    let rim_strength = if specular_refraction {
+        0.34 + edge_refract * 0.54
+    } else {
+        0.20 + edge_refract * 0.28
+    };
+    let dispersion = if specular_refraction {
+        0.08 + edge_refract * 0.20 * (1.0 - frosted * 0.5)
+    } else {
+        0.0
+    };
+
+    let lo_dark = (0.04 + opacity * 0.14).clamp(0.04, 0.35);
+    let hi_dark = (0.28 + opacity * 0.36).clamp(0.28, 0.72);
+    ctx.theme.regular = Material {
+        refraction: refraction_px * 0.85,
+        depth: depth_px * 0.85,
+        outer_refraction: 2.5 + edge_refract * 2.5,
+        outer_depth: 4.0,
+        dispersion,
+        blur: blur_px * 0.65,
+        dark_range: (lo_dark, hi_dark),
+        light_range: (0.48, 0.992),
+        rim: rim_strength * 0.85,
+        rim_base: 0.36,
+        dark_edge: 0.32,
+        edge_sides: 1.0,
+        light_spill: 0.08 + edge_refract * 0.12,
+        inner_glow: 0.18 + edge_refract * 0.24,
+        ..Material::REGULAR
+    };
+
+    ctx.theme.thick = Material {
+        refraction: refraction_px,
+        depth: depth_px,
+        outer_refraction: 3.0 + edge_refract * 3.0,
+        outer_depth: 4.5,
+        dispersion,
+        blur: blur_px,
+        dark_range: (lo_dark, hi_dark),
+        light_range: (0.50, 0.992),
+        rim: rim_strength,
+        rim_base: 0.38,
+        dark_edge: 0.36,
+        edge_sides: 1.0,
+        light_spill: 0.10 + edge_refract * 0.14,
+        inner_glow: 0.20 + edge_refract * 0.26,
+        shadow: 0.14 + opacity * 0.12,
+        ..Material::THICK
+    };
+}
+
+fn wallpaper_cache_file() -> PathBuf {
+    app_data_dir().join("wallpaper_cache.bin")
+}
+
+fn file_sig(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+fn read_wallpaper_disk_cache(path: &Path) -> Option<DecodedBackdrop> {
+    let (flen, mtime) = file_sig(path)?;
+    let bytes = std::fs::read(wallpaper_cache_file()).ok()?;
+    if bytes.len() < 32 || &bytes[..8] != WALLPAPER_CACHE_MAGIC {
+        return None;
+    }
+    let stored_len = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let stored_mtime = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let w = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
+    let h = u32::from_le_bytes(bytes[28..32].try_into().ok()?);
+    if stored_len != flen || stored_mtime != mtime || bytes.len() < 36 {
+        return None;
+    }
+    let plen = u32::from_le_bytes(bytes[32..36].try_into().ok()?) as usize;
+    let p_end = 36 + plen;
+    if bytes.len() < p_end {
+        return None;
+    }
+    let cached_path = std::str::from_utf8(&bytes[36..p_end]).ok()?;
+    if cached_path != path.to_string_lossy() {
+        return None;
+    }
+    let expected = (w as usize) * (h as usize) * 4;
+    if bytes.len() != p_end + expected {
+        return None;
+    }
+    Some(DecodedBackdrop {
+        w,
+        h,
+        rgba: bytes[p_end..].to_vec(),
+    })
+}
+
+fn write_wallpaper_disk_cache(path: &Path, w: u32, h: u32, rgba: &[u8]) {
+    let Some((flen, mtime)) = file_sig(path) else {
+        return;
+    };
+    let path_str = path.to_string_lossy();
+    let pbytes = path_str.as_bytes();
+    let cache_path = wallpaper_cache_file();
+    if let Some(parent) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = Vec::with_capacity(36 + pbytes.len() + rgba.len());
+    out.extend_from_slice(WALLPAPER_CACHE_MAGIC);
+    out.extend_from_slice(&flen.to_le_bytes());
+    out.extend_from_slice(&mtime.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&(pbytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(pbytes);
+    out.extend_from_slice(rgba);
+    let _ = std::fs::write(cache_path, out);
+}
+
+fn load_scaled_wallpaper(path: &Path, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::open(path).ok()?;
+    let resized = img.resize_to_fill(max_w, max_h, image::imageops::FilterType::Triangle);
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut bytes = rgba.into_raw();
+    for chunk in bytes.as_chunks_mut::<4>().0 {
+        chunk[0] = ((chunk[0] as u16 * 185) / 255) as u8;
+        chunk[1] = ((chunk[1] as u16 * 185) / 255) as u8;
+        chunk[2] = ((chunk[2] as u16 * 195) / 255) as u8;
+        chunk[3] = 255;
+    }
+    Some((w, h, bytes))
+}
+
+fn generate_preset_backdrop(w: u32, h: u32, kind: BackdropKind) -> (u32, u32, Vec<u8>) {
+    let (stops, angle, grain) = match kind {
+        BackdropKind::ObsidianEmber => (
+            ["#0B0914", "#4A1525", "#B45309"]
+                .map(str::to_owned)
+                .to_vec(),
+            128.0,
+            0.14,
+        ),
+        BackdropKind::CyberHorizon => (
+            ["#080C1F", "#1E298A", "#0F766E"]
+                .map(str::to_owned)
+                .to_vec(),
+            42.0,
+            0.12,
+        ),
+        BackdropKind::DeepOcean => (
+            ["#040B1A", "#0C3559", "#0E7490"]
+                .map(str::to_owned)
+                .to_vec(),
+            155.0,
+            0.10,
+        ),
+        BackdropKind::SlateVelvet => (
+            ["#090C12", "#1E293B", "#334155"]
+                .map(str::to_owned)
+                .to_vec(),
+            115.0,
+            0.18,
+        ),
+        _ => (
+            ["#0B1224", "#1D4ED8", "#0F766E"]
+                .map(str::to_owned)
+                .to_vec(),
+            132.0,
+            0.12,
+        ),
+    };
+    generate_custom_gradient(w, h, &stops, angle, grain)
+}
+
+fn generate_custom_gradient(
+    w: u32,
+    h: u32,
+    hex_stops: &[String],
+    angle_deg: f32,
+    grain: f32,
+) -> (u32, u32, Vec<u8>) {
+    let parsed: Vec<[f32; 3]> = hex_stops
+        .iter()
+        .take(3)
+        .filter_map(|s| parse_hex_color(s))
+        .map(|c| {
+            let [r, g, b, _] = c.to_array();
+            [r, g, b]
+        })
+        .collect();
+    let stops = if parsed.is_empty() {
+        vec![[0.06, 0.09, 0.16], [0.12, 0.30, 0.72], [0.68, 0.14, 0.38]]
+    } else {
+        parsed
+    };
+
+    let rad = angle_deg.to_radians();
+    let dir_x = rad.cos();
+    let dir_y = rad.sin();
+    let grain_amp = grain.clamp(0.0, 1.0) * 0.14;
+
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+    let wf = w.max(1) as f32;
+    let hf = h.max(1) as f32;
+
+    for y in 0..h {
+        let ny = y as f32 / hf - 0.5;
+        for x in 0..w {
+            let nx = x as f32 / wf - 0.5;
+            // Smooth rotated directional coordinate + gentle organic warp
+            let proj = nx * dir_x + ny * dir_y;
+            let ortho = -nx * dir_y + ny * dir_x;
+            let warp = (ortho * 3.2).sin() * 0.08;
+            let t = (proj + 0.5 + warp).clamp(0.0, 1.0);
+
+            let mut rgb = sample_stops(&stops, t);
+            if grain_amp > 0.001 {
+                let n = hash_noise(x, y);
+                for ch in &mut rgb {
+                    *ch = (*ch + n * grain_amp).clamp(0.0, 1.0);
+                }
+            }
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            buf[idx] = (rgb[0] * 255.0).round() as u8;
+            buf[idx + 1] = (rgb[1] * 255.0).round() as u8;
+            buf[idx + 2] = (rgb[2] * 255.0).round() as u8;
+            buf[idx + 3] = 255;
+        }
+    }
+    (w, h, buf)
+}
+
+fn sample_stops(stops: &[[f32; 3]], t: f32) -> [f32; 3] {
+    match stops.len() {
+        0 => [0.08, 0.1, 0.15],
+        1 => stops[0],
+        2 => [
+            stops[0][0] + (stops[1][0] - stops[0][0]) * t,
+            stops[0][1] + (stops[1][1] - stops[0][1]) * t,
+            stops[0][2] + (stops[1][2] - stops[0][2]) * t,
+        ],
+        _ => {
+            if t < 0.5 {
+                let k = t * 2.0;
+                [
+                    stops[0][0] + (stops[1][0] - stops[0][0]) * k,
+                    stops[0][1] + (stops[1][1] - stops[0][1]) * k,
+                    stops[0][2] + (stops[1][2] - stops[0][2]) * k,
+                ]
+            } else {
+                let k = (t - 0.5) * 2.0;
+                [
+                    stops[1][0] + (stops[2][0] - stops[1][0]) * k,
+                    stops[1][1] + (stops[2][1] - stops[1][1]) * k,
+                    stops[1][2] + (stops[2][2] - stops[1][2]) * k,
+                ]
+            }
+        }
+    }
+}
+
+fn hash_noise(x: u32, y: u32) -> f32 {
+    let mut n = x
+        .wrapping_mul(374_761_393)
+        .wrapping_add(y.wrapping_mul(668_265_263));
+    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+    let bits = (n ^ (n >> 16)) & 0xFFFF;
+    (bits as f32 / 65535.0) - 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glass_keeps_legible_bounds_and_opaque_web_viewport() {
+        let mut ctx = Context::new();
+        let extreme = GlassSettings {
+            intensity: 1.0,
+            blur_strength: 1.0,
+            transparency: 1.0,
+            reflection_intensity: 1.0,
+            reduced_transparency: false,
+            animations_enabled: true,
+            ..GlassSettings::default()
+        };
+        sync_theme_to_glass(&mut ctx, AppearanceMode::Glass, &extreme, true);
+        assert!(!ctx.theme.reduce_transparency);
+        assert!(ctx.theme.glass_tint >= 0.14 && ctx.theme.glass_tint <= 0.92);
+        assert!(ctx.theme.thick.blur > 10.0);
+
+        let reduced = GlassSettings {
+            reduced_transparency: true,
+            ..extreme
+        };
+        sync_theme_to_glass(&mut ctx, AppearanceMode::Glass, &reduced, false);
+        assert!(ctx.theme.reduce_transparency);
+        assert_eq!(ctx.theme.regular.refraction, 0.0);
+    }
+
+    #[test]
+    fn generates_rotated_gradient_with_grain() {
+        let (w, h, rgba) = generate_custom_gradient(
+            64,
+            32,
+            &["#112233".to_owned(), "#445566".to_owned()],
+            90.0,
+            0.25,
+        );
+        assert_eq!((w, h), (64, 32));
+        assert_eq!(rgba.len(), 64 * 32 * 4);
+    }
+}

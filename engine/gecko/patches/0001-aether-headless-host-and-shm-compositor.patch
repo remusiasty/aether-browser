@@ -1,0 +1,1403 @@
+diff --git a/widget/headless/AetherFrameBridge.cpp b/widget/headless/AetherFrameBridge.cpp
+new file mode 100644
+index 0000000000..41ec3f6fcc
+--- /dev/null
++++ b/widget/headless/AetherFrameBridge.cpp
+@@ -0,0 +1,254 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "AetherFrameBridge.h"
++
++#include <algorithm>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++
++#include "nsPrintfCString.h"
++
++#ifdef XP_WIN
++#  include <windows.h>
++#endif
++
++namespace mozilla::widget {
++
++namespace {
++
++constexpr uint32_t kMaxDefaultSlotBytes = 3840u * 2160u * 4u;
++
++std::mutex& BridgeRegistryMutex() {
++  static std::mutex sMutex;
++  return sMutex;
++}
++
++std::unordered_map<uintptr_t, RefPtr<AetherFrameBridge>>& BridgeRegistryMap() {
++  static std::unordered_map<uintptr_t, RefPtr<AetherFrameBridge>> sMap;
++  return sMap;
++}
++
++std::string SanitizeSessionToken(const nsACString& aSessionId) {
++  std::string out;
++  out.reserve(aSessionId.Length());
++  for (uint32_t i = 0; i < aSessionId.Length(); ++i) {
++    unsigned char ch = static_cast<unsigned char>(aSessionId.CharAt(i));
++    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
++        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
++      out.push_back(static_cast<char>(ch));
++    } else {
++      out.push_back('_');
++    }
++  }
++  if (out.empty()) {
++    out = "default";
++  }
++  return out;
++}
++
++}  // namespace
++
++struct AetherFrameBridge::Impl {
++  std::mutex publishMutex;
++  uint8_t* base = nullptr;
++#ifdef XP_WIN
++  HANDLE mapping = nullptr;
++#endif
++
++  ~Impl() {
++#ifdef XP_WIN
++    if (base) {
++      ::UnmapViewOfFile(base);
++      base = nullptr;
++    }
++    if (mapping) {
++      ::CloseHandle(mapping);
++      mapping = nullptr;
++    }
++#endif
++  }
++};
++
++AetherFrameBridge::AetherFrameBridge(std::unique_ptr<Impl> aImpl,
++                                     const nsACString& aShmName,
++                                     uint32_t aSlotCapacity,
++                                     size_t aTotalBytes)
++    : mImpl(std::move(aImpl)),
++      mShmName(aShmName),
++      mSlotCapacity(aSlotCapacity),
++      mTotalBytes(aTotalBytes) {}
++
++AetherFrameBridge::~AetherFrameBridge() = default;
++
++/* static */
++already_AddRefed<AetherFrameBridge> AetherFrameBridge::Create(
++    const nsACString& aSessionId, uint32_t aInitialWidth,
++    uint32_t aInitialHeight) {
++  uint64_t requestedBytes = static_cast<uint64_t>(std::max(1u, aInitialWidth)) *
++                            static_cast<uint64_t>(std::max(1u, aInitialHeight)) *
++                            4ULL;
++  uint64_t clampedSlot = std::max<uint64_t>(kMaxDefaultSlotBytes, requestedBytes);
++  if (clampedSlot > 128ULL * 1024ULL * 1024ULL) {
++    clampedSlot = 128ULL * 1024ULL * 1024ULL;
++  }
++  uint32_t slotCapacity = static_cast<uint32_t>(clampedSlot);
++  size_t totalBytes =
++      kAetherFrameHeaderSize + static_cast<size_t>(slotCapacity) * 2ULL;
++
++  std::string token = SanitizeSessionToken(aSessionId);
++
++#ifdef XP_WIN
++  DWORD pid = ::GetCurrentProcessId();
++  nsCString shmName = nsPrintfCString("Local\\aether-gecko-frame-%lu-%s",
++                                      static_cast<unsigned long>(pid),
++                                      token.c_str());
++
++  int wideLen = ::MultiByteToWideChar(CP_UTF8, 0, shmName.get(), -1, nullptr, 0);
++  if (wideLen <= 0) {
++    return nullptr;
++  }
++  std::wstring wideName(static_cast<size_t>(wideLen), L'\0');
++  ::MultiByteToWideChar(CP_UTF8, 0, shmName.get(), -1, wideName.data(),
++                        wideLen);
++
++  LARGE_INTEGER sizeLi;
++  sizeLi.QuadPart = static_cast<LONGLONG>(totalBytes);
++  HANDLE mapping = ::CreateFileMappingW(
++      INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, sizeLi.HighPart,
++      sizeLi.LowPart, wideName.c_str());
++  if (!mapping) {
++    return nullptr;
++  }
++
++  void* view = ::MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, totalBytes);
++  if (!view) {
++    ::CloseHandle(mapping);
++    return nullptr;
++  }
++
++  auto impl = std::make_unique<Impl>();
++  impl->mapping = mapping;
++  impl->base = static_cast<uint8_t*>(view);
++
++  auto* header = new (impl->base) SharedFrameHeader{};
++  header->magic = kAetherFrameShmMagic;
++  header->version = kAetherFrameShmVersion;
++  header->slot_capacity_bytes = slotCapacity;
++  header->active_slot.store(0, std::memory_order_relaxed);
++  header->seq.store(0, std::memory_order_release);
++
++  RefPtr<AetherFrameBridge> bridge =
++      new AetherFrameBridge(std::move(impl), shmName, slotCapacity, totalBytes);
++  return bridge.forget();
++#else
++  (void)token;
++  (void)totalBytes;
++  return nullptr;
++#endif
++}
++
++/* static */
++void AetherFrameBridge::RegisterBridge(uintptr_t aWidgetKey,
++                                       AetherFrameBridge* aBridge) {
++  if (!aWidgetKey || !aBridge) {
++    return;
++  }
++  std::lock_guard<std::mutex> lock(BridgeRegistryMutex());
++  BridgeRegistryMap()[aWidgetKey] = aBridge;
++}
++
++/* static */
++void AetherFrameBridge::UnregisterBridge(uintptr_t aWidgetKey) {
++  if (!aWidgetKey) {
++    return;
++  }
++  std::lock_guard<std::mutex> lock(BridgeRegistryMutex());
++  BridgeRegistryMap().erase(aWidgetKey);
++}
++
++/* static */
++already_AddRefed<AetherFrameBridge> AetherFrameBridge::LookupBridge(
++    uintptr_t aWidgetKey) {
++  if (!aWidgetKey) {
++    return nullptr;
++  }
++  std::lock_guard<std::mutex> lock(BridgeRegistryMutex());
++  auto it = BridgeRegistryMap().find(aWidgetKey);
++  if (it == BridgeRegistryMap().end()) {
++    return nullptr;
++  }
++  RefPtr<AetherFrameBridge> out = it->second;
++  return out.forget();
++}
++
++void AetherFrameBridge::PublishDrawTarget(gfx::DrawTarget* aDrawTarget) {
++  if (!aDrawTarget || !mImpl || !mImpl->base) {
++    return;
++  }
++
++  aDrawTarget->Flush();
++
++  uint8_t* srcData = nullptr;
++  gfx::IntSize srcSize;
++  int32_t srcStride = 0;
++  gfx::SurfaceFormat srcFormat = gfx::SurfaceFormat::UNKNOWN;
++  if (!aDrawTarget->LockBits(&srcData, &srcSize, &srcStride, &srcFormat) ||
++      !srcData) {
++    return;
++  }
++
++  if ((srcFormat != gfx::SurfaceFormat::B8G8R8A8 &&
++       srcFormat != gfx::SurfaceFormat::B8G8R8X8) ||
++      srcSize.width <= 0 || srcSize.height <= 0 || srcStride <= 0) {
++    aDrawTarget->ReleaseBits(srcData);
++    return;
++  }
++
++  const uint32_t width = static_cast<uint32_t>(srcSize.width);
++  const uint32_t dstStride = width * 4u;
++  uint32_t height = static_cast<uint32_t>(srcSize.height);
++  if (dstStride == 0) {
++    aDrawTarget->ReleaseBits(srcData);
++    return;
++  }
++  const uint32_t maxRows = mSlotCapacity / dstStride;
++  height = std::min(height, maxRows);
++  if (height == 0 || static_cast<uint32_t>(srcStride) < dstStride) {
++    aDrawTarget->ReleaseBits(srcData);
++    return;
++  }
++
++  {
++    std::lock_guard<std::mutex> lock(mImpl->publishMutex);
++    auto* header = reinterpret_cast<SharedFrameHeader*>(mImpl->base);
++    uint32_t currentSlot = header->active_slot.load(std::memory_order_relaxed);
++    uint32_t nextSlot = (currentSlot ^ 1u) & 1u;
++
++    size_t slotOffset =
++        kAetherFrameHeaderSize + static_cast<size_t>(nextSlot) * mSlotCapacity;
++    uint8_t* dst = mImpl->base + slotOffset;
++
++    if (static_cast<uint32_t>(srcStride) == dstStride) {
++      std::memcpy(dst, srcData, static_cast<size_t>(dstStride) * height);
++    } else {
++      for (uint32_t y = 0; y < height; ++y) {
++        std::memcpy(dst + static_cast<size_t>(y) * dstStride,
++                    srcData + static_cast<size_t>(y) * srcStride, dstStride);
++      }
++    }
++
++    header->slot_width[nextSlot].store(width, std::memory_order_release);
++    header->slot_height[nextSlot].store(height, std::memory_order_release);
++    header->slot_stride[nextSlot].store(dstStride, std::memory_order_release);
++    header->active_slot.store(nextSlot, std::memory_order_release);
++    header->seq.fetch_add(1, std::memory_order_acq_rel);
++  }
++
++  aDrawTarget->ReleaseBits(srcData);
++}
++
++}  // namespace mozilla::widget
+diff --git a/widget/headless/AetherFrameBridge.h b/widget/headless/AetherFrameBridge.h
+new file mode 100644
+index 0000000000..b794f11a4a
+--- /dev/null
++++ b/widget/headless/AetherFrameBridge.h
+@@ -0,0 +1,73 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef mozilla_widget_AetherFrameBridge_h
++#define mozilla_widget_AetherFrameBridge_h
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++
++#include "mozilla/RefPtr.h"
++#include "mozilla/gfx/2D.h"
++#include "nsISupportsImpl.h"
++#include "nsString.h"
++
++namespace mozilla::widget {
++
++inline constexpr uint32_t kAetherFrameShmMagic = 0x41474B31u;  // "AGK1"
++inline constexpr uint32_t kAetherFrameShmVersion = 1u;
++inline constexpr size_t kAetherFrameHeaderSize = 64;
++
++struct alignas(8) SharedFrameHeader {
++  uint32_t magic;
++  uint32_t version;
++  uint32_t slot_capacity_bytes;
++  std::atomic<uint32_t> active_slot;
++  std::atomic<uint64_t> seq;
++  std::atomic<uint32_t> slot_width[2];
++  std::atomic<uint32_t> slot_height[2];
++  std::atomic<uint32_t> slot_stride[2];
++  uint32_t reserved[4];
++};
++
++static_assert(sizeof(SharedFrameHeader) == kAetherFrameHeaderSize,
++              "SharedFrameHeader must be exactly 64 bytes");
++
++/**
++ * Double-buffered BGRA shared-memory bridge exporting painted Gecko frames
++ * from HeadlessCompositorWidget to the external Rust compositor host.
++ */
++class AetherFrameBridge final {
++ public:
++  NS_INLINE_DECL_THREADSAFE_REFCOUNTING(AetherFrameBridge)
++
++  static already_AddRefed<AetherFrameBridge> Create(const nsACString& aSessionId,
++                                                    uint32_t aInitialWidth,
++                                                    uint32_t aInitialHeight);
++
++  static void RegisterBridge(uintptr_t aWidgetKey, AetherFrameBridge* aBridge);
++  static void UnregisterBridge(uintptr_t aWidgetKey);
++  static already_AddRefed<AetherFrameBridge> LookupBridge(uintptr_t aWidgetKey);
++
++  void PublishDrawTarget(gfx::DrawTarget* aDrawTarget);
++
++  const nsCString& ShmName() const { return mShmName; }
++  size_t TotalBytes() const { return mTotalBytes; }
++
++ private:
++  struct Impl;
++  AetherFrameBridge(std::unique_ptr<Impl> aImpl, const nsACString& aShmName,
++                    uint32_t aSlotCapacity, size_t aTotalBytes);
++  ~AetherFrameBridge();
++
++  std::unique_ptr<Impl> mImpl;
++  nsCString mShmName;
++  uint32_t mSlotCapacity;
++  size_t mTotalBytes;
++};
++
++}  // namespace mozilla::widget
++
++#endif  // mozilla_widget_AetherFrameBridge_h
+diff --git a/widget/headless/AetherGeckoHost.cpp b/widget/headless/AetherGeckoHost.cpp
+new file mode 100644
+index 0000000000..205b7f9116
+--- /dev/null
++++ b/widget/headless/AetherGeckoHost.cpp
+@@ -0,0 +1,534 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "AetherGeckoHost.h"
++
++#include <cmath>
++#include <cstdint>
++#include <string>
++
++#include "AetherFrameBridge.h"
++#include "HeadlessWidget.h"
++#include "mozilla/BasicEvents.h"
++#include "mozilla/ClearOnShutdown.h"
++#include "mozilla/MouseEvents.h"
++#include "mozilla/Services.h"
++#include "mozilla/TimeStamp.h"
++#include "mozilla/WidgetUtils.h"
++#include "nsIAppStartup.h"
++#include "nsIObserverService.h"
++#include "nsPIDOMWindow.h"
++#include "nsPrintfCString.h"
++#include "nsServiceManagerUtils.h"
++#include "nsString.h"
++#include "nsThreadUtils.h"
++
++#ifdef XP_WIN
++#  include <windows.h>
++#else
++#  include <unistd.h>
++#endif
++
++namespace mozilla::widget {
++
++namespace {
++
++Modifiers ConvertRustModifiers(uint32_t aMods) {
++  Modifiers out = MODIFIER_NONE;
++  if (aMods & (1u << 0)) {
++    out |= MODIFIER_SHIFT;
++  }
++  if (aMods & (1u << 1)) {
++    out |= MODIFIER_CONTROL;
++  }
++  if (aMods & (1u << 2)) {
++    out |= MODIFIER_ALT;
++  }
++  if (aMods & (1u << 3)) {
++    out |= MODIFIER_META;
++  }
++  return out;
++}
++
++MouseButton ConvertMouseButton(uint32_t aButton) {
++  switch (aButton) {
++    case 1:
++      return MouseButton::eMiddle;
++    case 2:
++      return MouseButton::eSecondary;
++    default:
++      return MouseButton::ePrimary;
++  }
++}
++
++uint16_t ButtonToMaskFlag(MouseButton aButton) {
++  switch (aButton) {
++    case MouseButton::ePrimary:
++      return MouseButtonsFlag::ePrimaryFlag;
++    case MouseButton::eMiddle:
++      return MouseButtonsFlag::eMiddleFlag;
++    case MouseButton::eSecondary:
++      return MouseButtonsFlag::eSecondaryFlag;
++    default:
++      return MouseButtonsFlag::eNoButtons;
++  }
++}
++
++void AppendJsonEscapedString(nsCString& aOut, const nsACString& aRaw) {
++  aOut.Append('"');
++  for (uint32_t i = 0; i < aRaw.Length(); ++i) {
++    char ch = aRaw.CharAt(i);
++    switch (ch) {
++      case '"':
++        aOut.AppendLiteral("\\\"");
++        break;
++      case '\\':
++        aOut.AppendLiteral("\\\\");
++        break;
++      case '\n':
++        aOut.AppendLiteral("\\n");
++        break;
++      case '\r':
++        aOut.AppendLiteral("\\r");
++        break;
++      case '\t':
++        aOut.AppendLiteral("\\t");
++        break;
++      default:
++        aOut.Append(ch);
++        break;
++    }
++  }
++  aOut.Append('"');
++}
++
++uint64_t NowMs() {
++  return static_cast<uint64_t>(
++      (TimeStamp::Now() - TimeStamp::ProcessCreation()).ToMilliseconds());
++}
++
++}  // namespace
++
++StaticRefPtr<AetherGeckoHost> AetherGeckoHost::sSingleton;
++
++NS_IMPL_ISUPPORTS(AetherGeckoHost, nsIAetherGeckoHost, nsIObserver)
++
++AetherGeckoHost::AetherGeckoHost() = default;
++
++AetherGeckoHost::~AetherGeckoHost() { ShutdownCleanup(); }
++
++/* static */
++AetherGeckoHost& AetherGeckoHost::GetSingleton() {
++  if (!sSingleton) {
++    sSingleton = new AetherGeckoHost();
++    sSingleton->InitObserver();
++    ClearOnShutdown(&sSingleton);
++  }
++  return *sSingleton;
++}
++
++/* static */
++already_AddRefed<AetherGeckoHost> AetherGeckoHost::GetAddRefedSingleton() {
++  RefPtr<AetherGeckoHost> instance = &GetSingleton();
++  return instance.forget();
++}
++
++void AetherGeckoHost::InitObserver() {
++  if (nsCOMPtr<nsIObserverService> obs =
++          mozilla::services::GetObserverService()) {
++    obs->AddObserver(this, "xpcom-shutdown", false);
++  }
++}
++
++void AetherGeckoHost::ShutdownCleanup() {
++  mShuttingDown.store(true, std::memory_order_release);
++  {
++    std::lock_guard<std::mutex> lock(mSessionsMutex);
++    for (auto& [id, entry] : mSessions) {
++      AetherFrameBridge::UnregisterBridge(entry.widgetKey);
++    }
++    mSessions.clear();
++  }
++  if (mStdinThread.joinable()) {
++    mStdinThread.detach();
++  }
++}
++
++NS_IMETHODIMP
++AetherGeckoHost::Observe(nsISupports* aSubject, const char* aTopic,
++                         const char16_t* aData) {
++  if (aTopic && strcmp(aTopic, "xpcom-shutdown") == 0) {
++    ShutdownCleanup();
++  }
++  return NS_OK;
++}
++
++NS_IMETHODIMP
++AetherGeckoHost::StartIpc() {
++  if (mIpcStarted.exchange(true, std::memory_order_acq_rel)) {
++    return NS_OK;
++  }
++  mStdinThread = std::thread([self = RefPtr<AetherGeckoHost>(this)]() {
++    self->ReaderThreadMain();
++  });
++  return NS_OK;
++}
++
++void AetherGeckoHost::ReaderThreadMain() {
++  std::string buffer;
++  buffer.reserve(4096);
++  char chunk[4096];
++
++#ifdef XP_WIN
++  HANDLE hIn = ::GetStdHandle(STD_INPUT_HANDLE);
++  if (hIn == nullptr || hIn == INVALID_HANDLE_VALUE) {
++    return;
++  }
++  while (!mShuttingDown.load(std::memory_order_acquire)) {
++    DWORD bytesRead = 0;
++    BOOL ok = ::ReadFile(hIn, chunk, sizeof(chunk), &bytesRead, nullptr);
++    if (!ok || bytesRead == 0) {
++      break;
++    }
++    buffer.append(chunk, chunk + bytesRead);
++    size_t pos = 0;
++    while (true) {
++      size_t nl = buffer.find('\n', pos);
++      if (nl == std::string::npos) {
++        if (pos > 0) {
++          buffer.erase(0, pos);
++        }
++        break;
++      }
++      std::string line = buffer.substr(pos, nl - pos);
++      pos = nl + 1;
++      if (!line.empty() && line.back() == '\r') {
++        line.pop_back();
++      }
++      if (!line.empty()) {
++        NS_DispatchToMainThread(NS_NewRunnableFunction(
++            "AetherGeckoHost::DispatchCommand",
++            [cmd = std::move(line)]() {
++              if (nsCOMPtr<nsIObserverService> obs =
++                      mozilla::services::GetObserverService()) {
++                NS_ConvertUTF8toUTF16 utf16(cmd.c_str(), cmd.size());
++                obs->NotifyObservers(nullptr, "aether-gecko-command",
++                                     utf16.get());
++              }
++            }));
++      }
++    }
++  }
++#else
++  while (!mShuttingDown.load(std::memory_order_acquire)) {
++    ssize_t bytesRead = ::read(STDIN_FILENO, chunk, sizeof(chunk));
++    if (bytesRead <= 0) {
++      break;
++    }
++    buffer.append(chunk, chunk + bytesRead);
++    size_t pos = 0;
++    while (true) {
++      size_t nl = buffer.find('\n', pos);
++      if (nl == std::string::npos) {
++        if (pos > 0) {
++          buffer.erase(0, pos);
++        }
++        break;
++      }
++      std::string line = buffer.substr(pos, nl - pos);
++      pos = nl + 1;
++      if (!line.empty() && line.back() == '\r') {
++        line.pop_back();
++      }
++      if (!line.empty()) {
++        NS_DispatchToMainThread(NS_NewRunnableFunction(
++            "AetherGeckoHost::DispatchCommand",
++            [cmd = std::move(line)]() {
++              if (nsCOMPtr<nsIObserverService> obs =
++                      mozilla::services::GetObserverService()) {
++                NS_ConvertUTF8toUTF16 utf16(cmd.c_str(), cmd.size());
++                obs->NotifyObservers(nullptr, "aether-gecko-command",
++                                     utf16.get());
++              }
++            }));
++      }
++    }
++  }
++#endif
++
++  if (!mShuttingDown.load(std::memory_order_acquire)) {
++    NS_DispatchToMainThread(NS_NewRunnableFunction(
++        "AetherGeckoHost::ShutdownOnStdinEof", []() {
++          if (nsCOMPtr<nsIObserverService> obs =
++                  mozilla::services::GetObserverService()) {
++            obs->NotifyObservers(nullptr, "aether-gecko-command",
++                                 u"{\"cmd\":\"shutdown\"}");
++          }
++          if (nsCOMPtr<nsIAppStartup> appStartup =
++                  do_GetService("@mozilla.org/toolkit/app-startup;1")) {
++            bool quitting = false;
++            appStartup->Quit(nsIAppStartup::eForceQuit, 0, &quitting);
++          }
++        }));
++  }
++}
++
++void AetherGeckoHost::WriteStdoutLine(const nsACString& aLine) {
++  nsCString payload(aLine);
++  if (payload.IsEmpty() || payload.Last() != '\n') {
++    payload.Append('\n');
++  }
++  std::lock_guard<std::mutex> lock(mStdoutMutex);
++#ifdef XP_WIN
++  HANDLE hOut = ::GetStdHandle(STD_OUTPUT_HANDLE);
++  if (hOut != nullptr && hOut != INVALID_HANDLE_VALUE) {
++    const char* ptr = payload.get();
++    DWORD remaining = static_cast<DWORD>(payload.Length());
++    while (remaining > 0) {
++      DWORD written = 0;
++      if (!::WriteFile(hOut, ptr, remaining, &written, nullptr) ||
++          written == 0) {
++        break;
++      }
++      ptr += written;
++      remaining -= written;
++    }
++  }
++#else
++  const char* ptr = payload.get();
++  size_t remaining = payload.Length();
++  while (remaining > 0) {
++    ssize_t written = ::write(STDOUT_FILENO, ptr, remaining);
++    if (written <= 0) {
++      break;
++    }
++    ptr += written;
++    remaining -= static_cast<size_t>(written);
++  }
++#endif
++}
++
++NS_IMETHODIMP
++AetherGeckoHost::SendEvent(const nsACString& aJsonLine) {
++  WriteStdoutLine(aJsonLine);
++  return NS_OK;
++}
++
++NS_IMETHODIMP
++AetherGeckoHost::AttachWindow(const nsACString& aSessionId,
++                              mozIDOMWindowProxy* aWindow, uint32_t aWidth,
++                              uint32_t aHeight, nsACString& _retval) {
++  if (!aWindow) {
++    return NS_ERROR_INVALID_ARG;
++  }
++
++  nsPIDOMWindowOuter* outer = nsPIDOMWindowOuter::From(aWindow);
++  RefPtr<nsIWidget> widget = widget::WidgetUtils::DOMWindowToWidget(outer);
++  if (!widget || !widget->IsHeadlessWidget()) {
++    return NS_ERROR_FAILURE;
++  }
++
++  uint32_t safeW = std::max(1u, aWidth);
++  uint32_t safeH = std::max(1u, aHeight);
++
++  RefPtr<AetherFrameBridge> bridge =
++      AetherFrameBridge::Create(aSessionId, safeW, safeH);
++  if (!bridge) {
++    return NS_ERROR_OUT_OF_MEMORY;
++  }
++
++  auto* headless = static_cast<HeadlessWidget*>(widget.get());
++  uintptr_t widgetKey = reinterpret_cast<uintptr_t>(headless);
++  AetherFrameBridge::RegisterBridge(widgetKey, bridge);
++
++  {
++    std::lock_guard<std::mutex> lock(mSessionsMutex);
++    SessionState entry;
++    entry.widget = widget;
++    entry.widgetKey = widgetKey;
++    entry.bridge = bridge;
++    mSessions.insert_or_assign(
++        std::string(aSessionId.BeginReading(), aSessionId.Length()),
++        std::move(entry));
++  }
++
++  widget->Resize(DesktopSize(static_cast<double>(safeW),
++                             static_cast<double>(safeH)),
++                 true);
++  widget->Invalidate(LayoutDeviceIntRect(0, 0, safeW, safeH));
++
++  nsCString json;
++  json.AppendLiteral("{\"shm_name\":");
++  AppendJsonEscapedString(json, bridge->ShmName());
++  json.AppendLiteral(",\"shm_bytes\":");
++  json.AppendInt(static_cast<uint64_t>(bridge->TotalBytes()));
++  json.Append('}');
++  _retval.Assign(json);
++  return NS_OK;
++}
++
++NS_IMETHODIMP
++AetherGeckoHost::ResizeSession(const nsACString& aSessionId, uint32_t aWidth,
++                               uint32_t aHeight) {
++  RefPtr<nsIWidget> widget;
++  {
++    std::lock_guard<std::mutex> lock(mSessionsMutex);
++    auto it = mSessions.find(
++        std::string(aSessionId.BeginReading(), aSessionId.Length()));
++    if (it == mSessions.end()) {
++      return NS_OK;
++    }
++    widget = it->second.widget;
++  }
++  if (!widget || widget->Destroyed()) {
++    return NS_OK;
++  }
++
++  uint32_t safeW = std::max(1u, aWidth);
++  uint32_t safeH = std::max(1u, aHeight);
++  widget->Resize(DesktopSize(static_cast<double>(safeW),
++                             static_cast<double>(safeH)),
++                 true);
++  widget->Invalidate(LayoutDeviceIntRect(0, 0, safeW, safeH));
++  return NS_OK;
++}
++
++NS_IMETHODIMP
++AetherGeckoHost::DetachSession(const nsACString& aSessionId) {
++  uintptr_t widgetKey = 0;
++  {
++    std::lock_guard<std::mutex> lock(mSessionsMutex);
++    auto it = mSessions.find(
++        std::string(aSessionId.BeginReading(), aSessionId.Length()));
++    if (it != mSessions.end()) {
++      widgetKey = it->second.widgetKey;
++      mSessions.erase(it);
++    }
++  }
++  if (widgetKey != 0) {
++    AetherFrameBridge::UnregisterBridge(widgetKey);
++  }
++  return NS_OK;
++}
++
++NS_IMETHODIMP
++AetherGeckoHost::DispatchMouse(const nsACString& aSessionId, uint32_t aKind,
++                               float aX, float aY, uint32_t aButton,
++                               uint32_t aModifiers) {
++  RefPtr<nsIWidget> widget;
++  uint16_t buttonsMask = 0;
++  uint32_t clickCount = 0;
++  MouseButton mappedBtn = ConvertMouseButton(aButton);
++
++  LayoutDeviceIntPoint refPoint(NSToIntRound(aX), NSToIntRound(aY));
++  {
++    std::lock_guard<std::mutex> lock(mSessionsMutex);
++    auto it = mSessions.find(
++        std::string(aSessionId.BeginReading(), aSessionId.Length()));
++    if (it == mSessions.end()) {
++      return NS_OK;
++    }
++    SessionState& state = it->second;
++    widget = state.widget;
++    uint16_t flag = ButtonToMaskFlag(mappedBtn);
++
++    if (aKind == 1) {
++      uint64_t now = NowMs();
++      int32_t dx = std::abs(refPoint.x - state.lastClickPoint.x);
++      int32_t dy = std::abs(refPoint.y - state.lastClickPoint.y);
++      if (state.lastClickButton == static_cast<int16_t>(mappedBtn) &&
++          (now - state.lastClickTimeMs) <= 500 && dx <= 4 && dy <= 4) {
++        state.clickCount = state.clickCount + 1;
++      } else {
++        state.clickCount = 1;
++      }
++      state.lastClickPoint = refPoint;
++      state.lastClickTimeMs = now;
++      state.lastClickButton = static_cast<int16_t>(mappedBtn);
++      state.pressedButtonsMask |= flag;
++      clickCount = state.clickCount;
++    } else if (aKind == 2) {
++      state.pressedButtonsMask &= ~flag;
++      clickCount = state.clickCount > 0 ? state.clickCount : 1;
++    }
++    buttonsMask = state.pressedButtonsMask;
++  }
++
++  if (!widget || widget->Destroyed()) {
++    return NS_OK;
++  }
++
++  EventMessage msg = eMouseMove;
++  if (aKind == 1) {
++    msg = eMouseDown;
++  } else if (aKind == 2) {
++    msg = eMouseUp;
++  }
++
++  WidgetMouseEvent event(true, msg, widget, WidgetMouseEvent::eReal);
++  event.mRefPoint = refPoint;
++  event.mModifiers = ConvertRustModifiers(aModifiers);
++  event.mButtons = static_cast<int16_t>(buttonsMask);
++  event.mButton =
++      (aKind == 0) ? MouseButton::eNotPressed : static_cast<int16_t>(mappedBtn);
++  event.mClickCount = clickCount;
++  event.mInputSource = 1;
++  event.mTimeStamp = TimeStamp::Now();
++
++  widget->DispatchInputEvent(&event);
++
++  if (aKind == 2 && mappedBtn == MouseButton::eSecondary) {
++    WidgetPointerEvent ctxEvent(true, eContextMenu, widget);
++    ctxEvent.mRefPoint = refPoint;
++    ctxEvent.mModifiers = ConvertRustModifiers(aModifiers);
++    ctxEvent.mButtons = static_cast<int16_t>(buttonsMask);
++    ctxEvent.mButton = MouseButton::eSecondary;
++    ctxEvent.mInputSource = 1;
++    ctxEvent.mTimeStamp = TimeStamp::Now();
++    widget->DispatchInputEvent(&ctxEvent);
++  }
++  return NS_OK;
++}
++
++NS_IMETHODIMP
++AetherGeckoHost::DispatchWheel(const nsACString& aSessionId, float aX, float aY,
++                               double aDeltaX, double aDeltaY,
++                               uint32_t aModifiers) {
++  RefPtr<nsIWidget> widget;
++  uint16_t buttonsMask = 0;
++  {
++    std::lock_guard<std::mutex> lock(mSessionsMutex);
++    auto it = mSessions.find(
++        std::string(aSessionId.BeginReading(), aSessionId.Length()));
++    if (it == mSessions.end()) {
++      return NS_OK;
++    }
++    widget = it->second.widget;
++    buttonsMask = it->second.pressedButtonsMask;
++  }
++
++  if (!widget || widget->Destroyed()) {
++    return NS_OK;
++  }
++
++  WidgetWheelEvent event(true, eWheel, widget);
++  event.mRefPoint = LayoutDeviceIntPoint(NSToIntRound(aX), NSToIntRound(aY));
++  event.mModifiers = ConvertRustModifiers(aModifiers);
++  event.mButtons = static_cast<int16_t>(buttonsMask);
++  event.mDeltaMode = 0;
++  event.mDeltaX = -aDeltaX;
++  event.mDeltaY = -aDeltaY;
++  event.mOverflowDeltaX = event.mDeltaX;
++  event.mOverflowDeltaY = event.mDeltaY;
++  event.mLineOrPageDeltaX =
++      aDeltaX == 0.0 ? 0 : static_cast<int32_t>(std::lround(-aDeltaX / 20.0));
++  event.mLineOrPageDeltaY =
++      aDeltaY == 0.0 ? 0 : static_cast<int32_t>(std::lround(-aDeltaY / 20.0));
++  event.mTimeStamp = TimeStamp::Now();
++
++  widget->DispatchInputEvent(&event);
++  return NS_OK;
++}
++
++}  // namespace mozilla::widget
+diff --git a/widget/headless/AetherGeckoHost.h b/widget/headless/AetherGeckoHost.h
+new file mode 100644
+index 0000000000..7904b9b2f0
+--- /dev/null
++++ b/widget/headless/AetherGeckoHost.h
+@@ -0,0 +1,72 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef mozilla_widget_AetherGeckoHost_h
++#define mozilla_widget_AetherGeckoHost_h
++
++#include <atomic>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++
++#include "Units.h"
++#include "mozilla/RefPtr.h"
++#include "mozilla/StaticPtr.h"
++#include "nsIAetherGeckoHost.h"
++#include "nsIObserver.h"
++#include "nsIWidget.h"
++
++namespace mozilla::widget {
++
++class AetherFrameBridge;
++
++/**
++ * Main-process XPCOM service connecting the Gecko XRE app host to the Rust
++ * UI shell over JSON-lines stdin/stdout IPC and per-tab shared frame bridges.
++ */
++class AetherGeckoHost final : public nsIAetherGeckoHost, public nsIObserver {
++ public:
++  NS_DECL_THREADSAFE_ISUPPORTS
++  NS_DECL_NSIAETHERGECKOHOST
++  NS_DECL_NSIOBSERVER
++
++  static AetherGeckoHost& GetSingleton();
++  static already_AddRefed<AetherGeckoHost> GetAddRefedSingleton();
++
++ private:
++  struct SessionState {
++    RefPtr<nsIWidget> widget;
++    uintptr_t widgetKey = 0;
++    RefPtr<AetherFrameBridge> bridge;
++    uint16_t pressedButtonsMask = 0;
++    LayoutDeviceIntPoint lastClickPoint;
++    uint64_t lastClickTimeMs = 0;
++    int16_t lastClickButton = -1;
++    uint32_t clickCount = 0;
++  };
++
++  AetherGeckoHost();
++  ~AetherGeckoHost();
++
++  void InitObserver();
++  void ShutdownCleanup();
++  void ReaderThreadMain();
++  void WriteStdoutLine(const nsACString& aLine);
++
++  static StaticRefPtr<AetherGeckoHost> sSingleton;
++
++  std::mutex mStdoutMutex;
++  std::mutex mSessionsMutex;
++  std::unordered_map<std::string, SessionState> mSessions;
++
++  std::atomic<bool> mIpcStarted{false};
++  std::atomic<bool> mShuttingDown{false};
++  std::thread mStdinThread;
++};
++
++}  // namespace mozilla::widget
++
++#endif  // mozilla_widget_AetherGeckoHost_h
+diff --git a/widget/headless/HeadlessClipboard.cpp b/widget/headless/HeadlessClipboard.cpp
+index cb2dab5d0f..d9f3e14cef 100644
+--- a/widget/headless/HeadlessClipboard.cpp
++++ b/widget/headless/HeadlessClipboard.cpp
+@@ -4,12 +4,81 @@
+ 
+ #include "HeadlessClipboard.h"
+ 
++#include <cstring>
++#include "mozilla/Services.h"
++#include "nsIObserverService.h"
+ #include "nsISupportsPrimitives.h"
+ #include "nsComponentManagerUtils.h"
+ #include "nsCOMPtr.h"
+ 
++#ifdef XP_WIN
++#  include <windows.h>
++#endif
++
+ namespace mozilla::widget {
+ 
++namespace {
++
++#ifdef XP_WIN
++bool WriteWin32ClipboardText(const nsAString& aText) {
++  for (int attempt = 0; attempt < 3; ++attempt) {
++    if (::OpenClipboard(nullptr)) {
++      ::EmptyClipboard();
++      size_t charCount = static_cast<size_t>(aText.Length()) + 1;
++      HGLOBAL hMem =
++          ::GlobalAlloc(GMEM_MOVEABLE, charCount * sizeof(char16_t));
++      if (hMem) {
++        void* ptr = ::GlobalLock(hMem);
++        if (ptr) {
++          if (aText.Length() > 0) {
++            std::memcpy(ptr, aText.BeginReading(),
++                        static_cast<size_t>(aText.Length()) * sizeof(char16_t));
++          }
++          static_cast<char16_t*>(ptr)[aText.Length()] = u'\0';
++          ::GlobalUnlock(hMem);
++          if (!::SetClipboardData(CF_UNICODETEXT, hMem)) {
++            ::GlobalFree(hMem);
++          }
++        } else {
++          ::GlobalFree(hMem);
++        }
++      }
++      ::CloseClipboard();
++      return true;
++    }
++    ::Sleep(2);
++  }
++  return false;
++}
++
++bool ReadWin32ClipboardText(nsAString& aOut) {
++  if (!::IsClipboardFormatAvailable(CF_UNICODETEXT)) {
++    return false;
++  }
++  for (int attempt = 0; attempt < 3; ++attempt) {
++    if (::OpenClipboard(nullptr)) {
++      HANDLE hData = ::GetClipboardData(CF_UNICODETEXT);
++      bool ok = false;
++      if (hData) {
++        const wchar_t* locked =
++            static_cast<const wchar_t*>(::GlobalLock(hData));
++        if (locked) {
++          aOut.Assign(reinterpret_cast<const char16_t*>(locked));
++          ::GlobalUnlock(hData);
++          ok = true;
++        }
++      }
++      ::CloseClipboard();
++      return ok;
++    }
++    ::Sleep(2);
++  }
++  return false;
++}
++#endif
++
++}  // namespace
++
+ NS_IMPL_ISUPPORTS_INHERITED0(HeadlessClipboard, nsBaseClipboard)
+ 
+ HeadlessClipboard::HeadlessClipboard()
+@@ -29,8 +98,9 @@ HeadlessClipboard::SetNativeClipboardData(nsITransferable* aTransferable,
+   MOZ_DIAGNOSTIC_ASSERT(
+       nsIClipboard::IsClipboardTypeSupported(aWhichClipboard));
+ 
+-  // Clear out the clipboard in order to set the new data.
+-  EmptyNativeClipboardData(aWhichClipboard);
++  auto& clipboard = mClipboards[aWhichClipboard];
++  MOZ_ASSERT(clipboard);
++  clipboard->Clear();
+ 
+   nsTArray<nsCString> flavors;
+   nsresult rv = aTransferable->FlavorsTransferableCanExport(flavors);
+@@ -38,8 +108,8 @@ HeadlessClipboard::SetNativeClipboardData(nsITransferable* aTransferable,
+     return rv;
+   }
+ 
+-  auto& clipboard = mClipboards[aWhichClipboard];
+-  MOZ_ASSERT(clipboard);
++  nsAutoString plainText;
++  bool hasPlainText = false;
+ 
+   for (const auto& flavor : flavors) {
+     if (!flavor.EqualsLiteral(kTextMime) && !flavor.EqualsLiteral(kHTMLMime)) {
+@@ -59,8 +129,23 @@ HeadlessClipboard::SetNativeClipboardData(nsITransferable* aTransferable,
+ 
+     nsAutoString utf16string;
+     wideString->GetData(utf16string);
+-    flavor.EqualsLiteral(kTextMime) ? clipboard->SetText(utf16string)
+-                                    : clipboard->SetHTML(utf16string);
++    if (flavor.EqualsLiteral(kTextMime)) {
++      clipboard->SetText(utf16string);
++      plainText = utf16string;
++      hasPlainText = true;
++    } else {
++      clipboard->SetHTML(utf16string);
++    }
++  }
++
++  if (aWhichClipboard == ClipboardType::kGlobalClipboard && hasPlainText) {
++#ifdef XP_WIN
++    WriteWin32ClipboardText(plainText);
++#endif
++    if (nsCOMPtr<nsIObserverService> obs =
++            mozilla::services::GetObserverService()) {
++      obs->NotifyObservers(nullptr, "aether-clipboard-set", plainText.get());
++    }
+   }
+ 
+   return NS_OK;
+@@ -81,6 +166,27 @@ HeadlessClipboard::GetNativeClipboardData(const nsACString& aFlavor,
+   }
+ 
+   bool isText = aFlavor.EqualsLiteral(kTextMime);
++
++#ifdef XP_WIN
++  if (aWhichClipboard == ClipboardType::kGlobalClipboard && isText) {
++    nsAutoString osText;
++    if (ReadWin32ClipboardText(osText)) {
++      if (aThreshold && osText.Length() > aThreshold) {
++        return mozilla::Err(NS_ERROR_CLIPBOARD_TOO_BIG);
++      }
++      nsresult rv;
++      nsCOMPtr<nsISupportsString> dataWrapper =
++          do_CreateInstance(NS_SUPPORTS_STRING_CONTRACTID, &rv);
++      if (NS_SUCCEEDED(rv) && dataWrapper) {
++        rv = dataWrapper->SetData(osText);
++        if (NS_SUCCEEDED(rv)) {
++          return nsCOMPtr<nsISupports>(std::move(dataWrapper));
++        }
++      }
++    }
++  }
++#endif
++
+   if (!(isText ? clipboard->HasText() : clipboard->HasHTML())) {
+     return nsCOMPtr<nsISupports>{};
+   }
+@@ -108,6 +214,13 @@ nsresult HeadlessClipboard::EmptyNativeClipboardData(
+   auto& clipboard = mClipboards[aWhichClipboard];
+   MOZ_ASSERT(clipboard);
+   clipboard->Clear();
++#ifdef XP_WIN
++  if (aWhichClipboard == ClipboardType::kGlobalClipboard &&
++      ::OpenClipboard(nullptr)) {
++    ::EmptyClipboard();
++    ::CloseClipboard();
++  }
++#endif
+   return NS_OK;
+ }
+ 
+@@ -116,10 +229,14 @@ HeadlessClipboard::GetNativeClipboardSequenceNumber(
+     ClipboardType aWhichClipboard) {
+   MOZ_DIAGNOSTIC_ASSERT(
+       nsIClipboard::IsClipboardTypeSupported(aWhichClipboard));
++#ifdef XP_WIN
++  if (aWhichClipboard == ClipboardType::kGlobalClipboard) {
++    return static_cast<int32_t>(::GetClipboardSequenceNumber());
++  }
++#endif
+   auto& clipboard = mClipboards[aWhichClipboard];
+   MOZ_ASSERT(clipboard);
+   return clipboard->GetChangeCount();
+-  ;
+ }
+ 
+ mozilla::Result<bool, nsresult>
+@@ -133,6 +250,13 @@ HeadlessClipboard::HasNativeClipboardDataMatchingFlavors(
+ 
+   // Retrieve the union of all aHasType in aFlavorList
+   for (auto& flavor : aFlavorList) {
++#ifdef XP_WIN
++    if (aWhichClipboard == ClipboardType::kGlobalClipboard &&
++        flavor.EqualsLiteral(kTextMime) &&
++        ::IsClipboardFormatAvailable(CF_UNICODETEXT)) {
++      return true;
++    }
++#endif
+     if ((flavor.EqualsLiteral(kTextMime) && clipboard->HasText()) ||
+         (flavor.EqualsLiteral(kHTMLMime) && clipboard->HasHTML())) {
+       return true;
+diff --git a/widget/headless/HeadlessCompositorWidget.cpp b/widget/headless/HeadlessCompositorWidget.cpp
+index cbaa021c9d..c34b73811c 100644
+--- a/widget/headless/HeadlessCompositorWidget.cpp
++++ b/widget/headless/HeadlessCompositorWidget.cpp
+@@ -5,6 +5,8 @@
+ #include "mozilla/widget/PlatformWidgetTypes.h"
+ #include "HeadlessCompositorWidget.h"
+ #include "VsyncDispatcher.h"
++#include "AetherFrameBridge.h"
++#include "mozilla/gfx/2D.h"
+ 
+ namespace mozilla {
+ namespace widget {
+@@ -41,5 +43,57 @@ uintptr_t HeadlessCompositorWidget::GetWidgetKey() {
+   return reinterpret_cast<uintptr_t>(mWidget);
+ }
+ 
++HeadlessCompositorWidget::~HeadlessCompositorWidget() = default;
++
++already_AddRefed<gfx::DrawTarget>
++HeadlessCompositorWidget::StartRemoteDrawing() {
++  LayoutDeviceIntRegion region(
++      LayoutDeviceIntRect(LayoutDeviceIntPoint(0, 0), GetClientSize()));
++  return StartRemoteDrawingInRegion(region);
++}
++
++void HeadlessCompositorWidget::EndRemoteDrawing() {
++  if (mBackingDT) {
++    LayoutDeviceIntRegion region(
++        LayoutDeviceIntRect(LayoutDeviceIntPoint(0, 0), GetClientSize()));
++    EndRemoteDrawingInRegion(mBackingDT, region);
++  }
++}
++
++already_AddRefed<gfx::DrawTarget>
++HeadlessCompositorWidget::StartRemoteDrawingInRegion(
++    const LayoutDeviceIntRegion& aInvalidRegion) {
++  LayoutDeviceIntSize clientSize = GetClientSize();
++  if (clientSize.width <= 0 || clientSize.height <= 0) {
++    return nullptr;
++  }
++
++  gfx::IntSize gfxSize(clientSize.width, clientSize.height);
++  if (!mBackingDT || mBackingDT->GetSize() != gfxSize) {
++    mBackingDT = gfx::Factory::CreateDrawTarget(
++        gfx::BackendType::SKIA, gfxSize, gfx::SurfaceFormat::B8G8R8A8);
++    if (!mBackingDT) {
++      return nullptr;
++    }
++    mBackingDT->ClearRect(
++        gfx::Rect(0.0f, 0.0f, static_cast<float>(gfxSize.width),
++                  static_cast<float>(gfxSize.height)));
++  }
++
++  RefPtr<gfx::DrawTarget> dt = mBackingDT;
++  return dt.forget();
++}
++
++void HeadlessCompositorWidget::EndRemoteDrawingInRegion(
++    gfx::DrawTarget* aDrawTarget, const LayoutDeviceIntRegion& aInvalidRegion) {
++  if (!aDrawTarget) {
++    return;
++  }
++  if (RefPtr<AetherFrameBridge> bridge =
++          AetherFrameBridge::LookupBridge(GetWidgetKey())) {
++    bridge->PublishDrawTarget(aDrawTarget);
++  }
++}
++
+ }  // namespace widget
+ }  // namespace mozilla
+diff --git a/widget/headless/HeadlessCompositorWidget.h b/widget/headless/HeadlessCompositorWidget.h
+index 8374cd0094..d9268c19ae 100644
+--- a/widget/headless/HeadlessCompositorWidget.h
++++ b/widget/headless/HeadlessCompositorWidget.h
+@@ -6,6 +6,7 @@
+ #define widget_headless_HeadlessCompositorWidget_h
+ 
+ #include "mozilla/widget/CompositorWidget.h"
++#include "mozilla/gfx/2D.h"
+ 
+ #include "HeadlessWidget.h"
+ 
+@@ -40,11 +41,23 @@ class HeadlessCompositorWidget final : public CompositorWidget,
+     return this;
+   }
+ 
++  already_AddRefed<gfx::DrawTarget> StartRemoteDrawing() override;
++  void EndRemoteDrawing() override;
++  already_AddRefed<gfx::DrawTarget> StartRemoteDrawingInRegion(
++      const LayoutDeviceIntRegion& aInvalidRegion) override;
++  void EndRemoteDrawingInRegion(
++      gfx::DrawTarget* aDrawTarget,
++      const LayoutDeviceIntRegion& aInvalidRegion) override;
++
++ protected:
++  ~HeadlessCompositorWidget() override;
++
+  private:
+   HeadlessWidget* mWidget;
+ 
+   // See GtkCompositorWidget for the justification for this mutex.
+   DataMutex<LayoutDeviceIntSize> mClientSize;
++  RefPtr<gfx::DrawTarget> mBackingDT;
+ };
+ 
+ }  // namespace widget
+diff --git a/widget/headless/HeadlessWidget.cpp b/widget/headless/HeadlessWidget.cpp
+index 0841e299ea..15d826299d 100644
+--- a/widget/headless/HeadlessWidget.cpp
++++ b/widget/headless/HeadlessWidget.cpp
+@@ -21,6 +21,7 @@
+ #include "mozilla/widget/Screen.h"
+ #include "nsIScreen.h"
+ #include "HeadlessKeyBindings.h"
++#include "AetherFrameBridge.h"
+ 
+ using namespace mozilla;
+ using namespace mozilla::gfx;
+@@ -95,6 +96,7 @@ void HeadlessWidget::Destroy() {
+     return;
+   }
+   LOG(("HeadlessWidget::Destroy [%p]\n", (void*)this));
++  AetherFrameBridge::UnregisterBridge(reinterpret_cast<uintptr_t>(this));
+   mDestroyed = true;
+ 
+   if (sActiveWindows) {
+diff --git a/widget/headless/components.conf b/widget/headless/components.conf
+new file mode 100644
+index 0000000000..d97d61b145
+--- /dev/null
++++ b/widget/headless/components.conf
+@@ -0,0 +1,15 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++Classes = [
++    {
++        'cid': '{7b5b4f21-6c4e-4b3a-9d72-1f90e3c8a101}',
++        'contract_ids': ['@aether-gecko/host;1'],
++        'singleton': True,
++        'type': 'mozilla::widget::AetherGeckoHost',
++        'constructor': 'mozilla::widget::AetherGeckoHost::GetAddRefedSingleton',
++        'headers': ['/widget/headless/AetherGeckoHost.h'],
++        'processes': ProcessSelector.MAIN_PROCESS_ONLY,
++    },
++]
+diff --git a/widget/headless/moz.build b/widget/headless/moz.build
+index e6c2b17d72..c2c50a9232 100644
+--- a/widget/headless/moz.build
++++ b/widget/headless/moz.build
+@@ -7,7 +7,13 @@ with Files("**"):
+ 
+ DIRS += ["tests"]
+ 
++XPCOM_MANIFESTS += [
++    "components.conf",
++]
++
+ LOCAL_INCLUDES += [
++    "/dom/base",
++    "/gfx/2d",
+     "/widget",
+     "/widget/headless",
+ ]
+@@ -19,7 +25,6 @@ LOCAL_INCLUDES += [
+ ]
+ 
+ UNIFIED_SOURCES += [
+-    "HeadlessClipboard.cpp",
+     "HeadlessClipboardData.cpp",
+     "HeadlessCompositorWidget.cpp",
+     "HeadlessScreenHelper.cpp",
+@@ -27,6 +32,13 @@ UNIFIED_SOURCES += [
+     "HeadlessWidget.cpp",
+ ]
+ 
++# Non-unified so Win32 headers inside HeadlessClipboard/AetherFrameBridge/AetherGeckoHost cannot collide with Gecko sources.
++SOURCES += [
++    "AetherFrameBridge.cpp",
++    "AetherGeckoHost.cpp",
++    "HeadlessClipboard.cpp",
++]
++
+ if widget_dir == "gtk":
+     UNIFIED_SOURCES += [
+         "HeadlessLookAndFeelGTK.cpp",
+diff --git a/widget/moz.build b/widget/moz.build
+index 813b1d5351..4f0adb1621 100644
+--- a/widget/moz.build
++++ b/widget/moz.build
+@@ -119,6 +119,7 @@ DIRS += ["headless"]
+ #
+ 
+ XPIDL_SOURCES += [
++    "nsIAetherGeckoHost.idl",
+     "nsIAppShell.idl",
+     "nsIBaseWindow.idl",
+     "nsIBidiKeyboard.idl",
+diff --git a/widget/nsIAetherGeckoHost.idl b/widget/nsIAetherGeckoHost.idl
+new file mode 100644
+index 0000000000..3aeabf43d9
+--- /dev/null
++++ b/widget/nsIAetherGeckoHost.idl
+@@ -0,0 +1,33 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "nsISupports.idl"
++
++interface mozIDOMWindowProxy;
++
++[scriptable, uuid(5d9c6e1b-7d4b-4b88-9b3a-2b5c34a6e109)]
++interface nsIAetherGeckoHost : nsISupports {
++  void startIpc();
++  void sendEvent(in AUTF8String aJsonLine);
++  AUTF8String attachWindow(in ACString aSessionId,
++                           in mozIDOMWindowProxy aWindow,
++                           in uint32_t aWidth,
++                           in uint32_t aHeight);
++  void resizeSession(in ACString aSessionId,
++                     in uint32_t aWidth,
++                     in uint32_t aHeight);
++  void detachSession(in ACString aSessionId);
++  void dispatchMouse(in ACString aSessionId,
++                     in uint32_t aKind,
++                     in float aX,
++                     in float aY,
++                     in uint32_t aButton,
++                     in uint32_t aModifiers);
++  void dispatchWheel(in ACString aSessionId,
++                     in float aX,
++                     in float aY,
++                     in double aDeltaX,
++                     in double aDeltaY,
++                     in uint32_t aModifiers);
++};

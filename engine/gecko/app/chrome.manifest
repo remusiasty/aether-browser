@@ -1,0 +1,6 @@
+content aetherhost content/ contentaccessible=yes
+content branding branding/
+resource aetherapp ./
+category webextension-modules aetherhost chrome://aetherhost/content/ext-aether.json
+category webextension-scripts c-aetherhost chrome://aetherhost/content/ext-aether.js
+category webextension-scripts-addon aetherhost chrome://aetherhost/content/ext-aether-child.js
