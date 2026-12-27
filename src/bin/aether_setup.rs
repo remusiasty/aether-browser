@@ -27,6 +27,8 @@ fn run_windows_setup() -> Result<(), String> {
     let silent = args.iter().any(|a| a.eq_ignore_ascii_case("/S"));
     let all_users = args.iter().any(|a| a.eq_ignore_ascii_case("/ALLUSERS"));
     let skip_shortcuts = args.iter().any(|a| a.eq_ignore_ascii_case("/NOSHORTCUTS"));
+    let skip_reg = args.iter().any(|a| a.eq_ignore_ascii_case("/NOREG"));
+    let launch_after = args.iter().any(|a| a.eq_ignore_ascii_case("/LAUNCH"));
 
     let custom_dir = args
         .iter()
@@ -46,6 +48,13 @@ fn run_windows_setup() -> Result<(), String> {
     let (_, manifest) = read_embedded_manifest(&self_exe)?;
     let total_raw_bytes: u64 = manifest.iter().map(|m| m.uncompressed_len).sum();
     let est_kb = ((total_raw_bytes / 1024).max(1)) as u32;
+
+    if launch_after {
+        let exe_path = install_dir.join("aether-browser.exe");
+        if exe_path.is_file() {
+            let _ = std::process::Command::new(&exe_path).spawn();
+        }
+    }
 
     if !silent {
         let prompt = format!(
@@ -83,9 +92,11 @@ fn run_windows_setup() -> Result<(), String> {
     } else {
         HKEY_CURRENT_USER
     };
-    register_windows_installation(root_hkey, &install_dir, est_kb, true)?;
+    if !skip_reg {
+        register_windows_installation(root_hkey, &install_dir, est_kb, true)?;
+    }
 
-    if !skip_shortcuts {
+    if !skip_shortcuts && !skip_reg {
         let exe_path = install_dir.join("aether-browser.exe");
         let uninstall_path = install_dir.join("uninstall.exe");
         let ico_path = install_dir.join("aether.ico");
@@ -129,6 +140,13 @@ fn run_windows_setup() -> Result<(), String> {
                 "Aether Browser",
                 &icon_ref,
             )?;
+        }
+    }
+
+    if launch_after {
+        let exe_path = install_dir.join("aether-browser.exe");
+        if exe_path.is_file() {
+            let _ = std::process::Command::new(&exe_path).spawn();
         }
     }
 

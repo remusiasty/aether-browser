@@ -329,6 +329,21 @@ impl AetherBrowserApp {
                     self.state.updater.status_message =
                         Some(format!("Downloaded update installer to {}", path.display()));
                     self.state.updater.downloaded_installer = Some(path.clone());
+                    let installed_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                        .filter(|d| d.join("uninstall.exe").is_file());
+                    if let Some(dir) = installed_dir {
+                        let _ = std::process::Command::new(&path)
+                            .arg("/S")
+                            .arg(format!("/D={}", dir.display()))
+                            .arg("/LAUNCH")
+                            .spawn();
+                        self.show_toast("Installing update and restarting Aether…", ctx);
+                        self.shutdown();
+                        ctx.close_window();
+                        return;
+                    }
                     let _ = std::process::Command::new(&path).spawn();
                     self.show_toast("Update installer launched cleanly", ctx);
                 }

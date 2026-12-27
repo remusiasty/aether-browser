@@ -10,7 +10,7 @@ $AppIni = Join-Path $RepoRoot "engine\gecko\app\application.ini"
 $VersionRs = Join-Path $RepoRoot "src\version.rs"
 
 $cargoText = Get-Content -Raw -Encoding UTF8 $CargoToml
-if ($cargoText -notmatch '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') {
+if ($cargoText -notmatch '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9.]+)?"') {
     throw "Could not find package version in Cargo.toml"
 }
 $maj = [int]$Matches[1]
@@ -20,11 +20,11 @@ $oldVer = "$maj.$min.$pat"
 $newVer = "$maj.$min.$($pat + 1)"
 $today = (Get-Date).ToString("yyyy-MM-dd")
 
-$cargoText = [regex]::Replace($cargoText, '(?m)^(version\s*=\s*")\d+\.\d+\.\d+(")', "`${1}$newVer`${2}", 1)
+$cargoText = [regex]::Replace($cargoText, '(?m)^(version\s*=\s*")\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?(")', "`${1}$newVer`${2}", 1)
 Set-Content -Path $CargoToml -Value $cargoText -Encoding UTF8 -NoNewline
 
 $iniText = Get-Content -Raw -Encoding UTF8 $AppIni
-$iniText = [regex]::Replace($iniText, '(?m)^(Version=)\d+\.\d+\.\d+', "`${1}$newVer", 1)
+$iniText = [regex]::Replace($iniText, '(?m)^(Version=)\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?', "`${1}$newVer", 1)
 Set-Content -Path $AppIni -Value $iniText -Encoding UTF8 -NoNewline
 
 $verText = Get-Content -Raw -Encoding UTF8 $VersionRs

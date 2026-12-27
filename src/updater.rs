@@ -1,6 +1,6 @@
 use crate::version::{
-    APP_VERSION, BUILD_COMMIT, REPO_API_MAIN_COMMIT, REPO_API_RELEASES_LATEST, REPO_URL,
-    is_newer_version,
+    APP_VERSION, BUILD_COMMIT, REPO_API_MAIN_COMMIT, REPO_API_RELEASES_LATEST, REPO_API_TAGS,
+    REPO_URL, is_newer_version,
 };
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -91,6 +91,27 @@ struct ApiCommit {
     #[serde(default)]
     html_url: String,
     commit: ApiCommitInner,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiTag {
+    name: String,
+}
+
+/// Picks the newest version tag from GitHub `/tags` JSON (used when no formal Release is attached yet).
+pub fn parse_github_tags_newest(
+    json_str: &str,
+    current_ver: &str,
+) -> Result<Option<String>, String> {
+    let tags: Vec<ApiTag> =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid GitHub tags JSON: {e}"))?;
+    let mut best: Option<String> = None;
+    for t in tags {
+        if is_newer_version(&t.name, best.as_deref().unwrap_or(current_ver)) {
+            best = Some(t.name);
+        }
+    }
+    Ok(best)
 }
 
 /// Validates that an update release or installer download URL uses HTTPS on GitHub hosts.
@@ -240,9 +261,40 @@ pub fn check_github_updates(last_known_main_sha: Option<&str>) -> UpdateCheckRes
             Err(e) => err_notes.push(e),
         },
         Ok((404, _)) => {
-            release_note = format!(
-                "No GitHub Releases published yet on remusiasty/aether-browser (running v{APP_VERSION})."
-            );
+            // If no formal GitHub Release has been published yet, check GitHub tags (e.g. `0.1.0-fix`) cleanly.
+            let mut tag_hit: Option<String> = None;
+            if let Ok((200, tbody)) =
+                http_get_bytes(REPO_API_TAGS, "application/vnd.github+json", 256 * 1024)
+                && let Ok(tstr) = String::from_utf8(tbody)
+                && let Ok(Some(newer_tag)) = parse_github_tags_newest(&tstr, APP_VERSION)
+            {
+                tag_hit = Some(newer_tag);
+            }
+            if let Some(tag) = tag_hit {
+                let clean = tag
+                    .trim()
+                    .trim_start_matches('v')
+                    .trim_start_matches('V')
+                    .to_owned();
+                update_available = true;
+                release_note = format!(
+                    "New version {tag} tagged on GitHub (current {APP_VERSION}); publish release assets to enable 1-click install."
+                );
+                latest_release = Some(GitHubReleaseInfo {
+                    tag_name: tag.clone(),
+                    clean_version: clean,
+                    title: format!("Tag {tag}"),
+                    html_url: format!("{REPO_URL}/releases/tag/{tag}"),
+                    published_at: String::new(),
+                    body: String::new(),
+                    windows_installer_url: None,
+                    windows_installer_name: None,
+                });
+            } else {
+                release_note = format!(
+                    "No GitHub Releases published yet on remusiasty/aether-browser (running v{APP_VERSION})."
+                );
+            }
         }
         Ok((status, _)) => {
             err_notes.push(format!("GitHub Releases API returned HTTP {status}"));
@@ -511,6 +563,24 @@ mod tests {
         assert_eq!(
             parsed.windows_installer_name.as_deref(),
             Some("AetherBrowserSetup-0.1.1-win64.exe")
+        );
+
+        let hotfix_json = r#"{
+            "tag_name": "0.1.0-fix",
+            "name": "Aether Browser 0.1.0-fix",
+            "html_url": "https://github.com/remusiasty/aether-browser/releases/tag/0.1.0-fix",
+            "assets": [{
+                "name": "AetherBrowserSetup-0.1.0-fix-win64.exe",
+                "browser_download_url": "https://github.com/remusiasty/aether-browser/releases/download/0.1.0-fix/AetherBrowserSetup-0.1.0-fix-win64.exe"
+            }]
+        }"#;
+        let hotfix = parse_github_release_json(hotfix_json)?;
+        assert!(is_newer_version(&hotfix.clean_version, "0.1.0"));
+
+        let tags_json = r#"[{"name":"0.1.0"},{"name":"0.1.0-fix"}]"#;
+        assert_eq!(
+            parse_github_tags_newest(tags_json, "0.1.0")?.as_deref(),
+            Some("0.1.0-fix")
         );
         Ok(())
     }

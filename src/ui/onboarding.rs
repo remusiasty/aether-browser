@@ -50,7 +50,7 @@ pub fn render_onboarding_studio(
         0 => (
             Icon::Palette,
             "Step 1 of 7 • Pick Your Look",
-            "Choose a theme you enjoy — including experimental blurred-wallpaper [Exp] variants.",
+            "Choose your preferred look — wallpaper blur matches your desktop automatically.",
         ),
         1 => (
             Icon::Sidebar,
@@ -291,9 +291,8 @@ fn render_step_theme(ui: &mut Ui, state: &AppState, commands: &mut Vec<AppComman
             }
         });
     } else {
-        // [exp] Experimental blurred-wallpaper option alongside standard opaque themes.
         ui.horizontal(|ui| {
-            ui.strong("[Exp] Wallpaper Blur:");
+            ui.strong("Panel Backdrop:");
             ui.caption(match cur {
                 AppearanceMode::Default | AppearanceMode::DefaultExp => {
                     if sys_dark {
@@ -302,13 +301,13 @@ fn render_step_theme(ui: &mut Ui, state: &AppState, commands: &mut Vec<AppComman
                         "Windows Light Mode detected."
                     }
                 }
-                _ => "Transparent Gaussian blur over your wallpaper.",
+                _ => "Wallpaper Blur blends your desktop cleanly behind panels.",
             });
             ui.spacer();
             let mut exp_idx = if use_exp { 1 } else { 0 };
             if ui
                 .add(
-                    Segmented::new(&mut exp_idx, &["Standard Solid", "Blurred Wallpaper [Exp]"])
+                    Segmented::new(&mut exp_idx, &["Classic Solid", "Wallpaper Blur (Main)"])
                         .width(340.0),
                 )
                 .changed()

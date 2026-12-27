@@ -110,7 +110,7 @@ fn category_meta(idx: usize) -> (&'static str, &'static str, Icon, Color) {
         ),
         CAT_ABOUT => (
             "About Aether & Updates",
-            "Version 0.1.0 (main) • GitHub Releases, Changelog & Contributors",
+            "Version details, GitHub Releases, main branch monitor & Changelog",
             Icon::Info,
             Color::rgb(0.24, 0.56, 0.96),
         ),
@@ -430,7 +430,6 @@ pub fn render_internal_settings_page(
                             target_scroll_y = Some((ui.cursor.y - scroll_origin_y).max(0.0));
                         }
                         render_appearance_section(ui, &props, &mut output);
-                        render_credits_section(ui, props.glass_active, &mut output);
                     }
 
                     if (active_cat == CAT_SIDEBAR || active_cat == CAT_ALL)
@@ -583,88 +582,71 @@ fn render_appearance_section(
             ));
         });
 
-        let mut mode_idx = match state.config.appearance_mode {
-            AppearanceMode::Default | AppearanceMode::DefaultExp => 0,
-            AppearanceMode::Dark | AppearanceMode::DarkExp => 1,
-            AppearanceMode::Light | AppearanceMode::LightExp => 2,
+        let mut main_idx = match state.config.appearance_mode {
+            AppearanceMode::DefaultExp => 0,
+            AppearanceMode::DarkExp => 1,
+            AppearanceMode::LightExp => 2,
             AppearanceMode::Glass => 3,
+            AppearanceMode::Default => 0,
+            AppearanceMode::Dark => 1,
+            AppearanceMode::Light => 2,
         };
         if ui
             .add(
                 Segmented::new(
-                    &mut mode_idx,
-                    &["System Default", "Dark", "Light", "Liquid Glass"],
+                    &mut main_idx,
+                    &["System Blur", "Dark Blur", "Light Blur", "Liquid Glass"],
                 )
                 .width(ui.available_width().min(560.0)),
             )
             .changed()
         {
-            let keep_exp = state.config.appearance_mode.is_experimental();
-            let next_mode = match mode_idx {
-                1 => {
-                    if keep_exp {
-                        AppearanceMode::DarkExp
-                    } else {
-                        AppearanceMode::Dark
-                    }
-                }
-                2 => {
-                    if keep_exp {
-                        AppearanceMode::LightExp
-                    } else {
-                        AppearanceMode::Light
-                    }
-                }
+            let next_mode = match main_idx {
+                1 => AppearanceMode::DarkExp,
+                2 => AppearanceMode::LightExp,
                 3 => AppearanceMode::Glass,
-                _ => {
-                    if keep_exp {
-                        AppearanceMode::DefaultExp
-                    } else {
-                        AppearanceMode::Default
-                    }
-                }
+                _ => AppearanceMode::DefaultExp,
             };
             output
                 .commands
                 .push(AppCommand::SetAppearanceMode(next_mode));
         }
 
-        // [exp] Experimental blurred-wallpaper themes alongside standard opaque and Liquid Glass modes.
         ui.space(2.0);
         ui.horizontal(|ui| {
             ui.spacing = 6.0;
-            ui.strong("[Exp] Wallpaper Blur Themes");
-            ui.caption("Subtle Gaussian wallpaper blur through panels (experimental)");
+            ui.strong("Classic Solid Themes");
+            ui.caption("Switch between Wallpaper Blur (Main) and solid opaque panels");
         });
-        let mut exp_idx = match state.config.appearance_mode {
-            AppearanceMode::DefaultExp => 1,
-            AppearanceMode::DarkExp => 2,
-            AppearanceMode::LightExp => 3,
+        let mut solid_idx = match state.config.appearance_mode {
+            AppearanceMode::Default => 1,
+            AppearanceMode::Dark => 2,
+            AppearanceMode::Light => 3,
             _ => 0,
         };
         if ui
             .add(
                 Segmented::new(
-                    &mut exp_idx,
+                    &mut solid_idx,
                     &[
-                        "Standard",
-                        "System Blur [Exp]",
-                        "Dark Blur [Exp]",
-                        "Light Blur [Exp]",
+                        "Wallpaper Blur (Main)",
+                        "System Solid",
+                        "Dark Solid",
+                        "Light Solid",
                     ],
                 )
                 .width(ui.available_width().min(620.0)),
             )
             .changed()
         {
-            let next_mode = match exp_idx {
-                1 => AppearanceMode::DefaultExp,
-                2 => AppearanceMode::DarkExp,
-                3 => AppearanceMode::LightExp,
+            let next_mode = match solid_idx {
+                1 => AppearanceMode::Default,
+                2 => AppearanceMode::Dark,
+                3 => AppearanceMode::Light,
                 _ => match state.config.appearance_mode {
-                    AppearanceMode::DefaultExp => AppearanceMode::Default,
-                    AppearanceMode::DarkExp => AppearanceMode::Dark,
-                    AppearanceMode::LightExp => AppearanceMode::Light,
+                    AppearanceMode::Default => AppearanceMode::DefaultExp,
+                    AppearanceMode::Dark => AppearanceMode::DarkExp,
+                    AppearanceMode::Light => AppearanceMode::LightExp,
                     other => other,
                 },
             };
@@ -921,48 +903,6 @@ fn render_appearance_section(
         if glass_changed {
             output.commands.push(AppCommand::UpdateGlassSettings(g));
         }
-    });
-}
-
-fn render_credits_section(ui: &mut Ui, glass_active: bool, output: &mut SettingsPageOutput) {
-    glass_card(ui, glass_active, |ui| {
-        ui.spacing = 8.0;
-        ui.horizontal(|ui| {
-            ui.spacing = 10.0;
-            let badge = ui.allocate(Vec2::splat(30.0));
-            let accent = ui
-                .ctx
-                .theme
-                .accent
-                .ensure_contrast_on(ui.surface.darkness() > 0.5);
-            {
-                let mut p = ui.painter();
-                p.fill(badge, Corner::Radius(9.0), accent.alpha(0.20));
-                p.stroke(badge, Corner::Radius(9.0), 1.0, accent.alpha(0.50));
-                p.icon(badge.center(), 15.0, Icon::Heart, accent);
-            }
-            ui.scope(|ui| {
-                ui.spacing = 2.0;
-                ui.strong("Credits & Open-Source Attribution");
-                ui.caption("Built in Rust & powered exclusively by Mozilla Gecko.");
-            });
-            ui.spacer();
-            if ui
-                .add(
-                    Button::new("github.com/MasterKPG/rust-glass")
-                        .icon(Icon::Link)
-                        .small()
-                        .static_press(),
-                )
-                .clicked
-            {
-                output.commands.push(AppCommand::NewTab {
-                    url: Some("https://github.com/MasterKPG/rust-glass".to_owned()),
-                    private_mode: false,
-                });
-            }
-        });
-        ui.caption("Special thanks to MasterKPG for creating the rust-glass GPU Liquid Glass UI framework powering Aether's optical shaders and controls.");
     });
 }
 
@@ -2311,7 +2251,7 @@ fn render_about_section(
                     );
                 });
                 ui.caption(&format!(
-                    "Built with Rust + Mozilla Gecko • Build {BUILD_COMMIT} • Versioning increments x.x.+1 on main"
+                    "Built with Rust + Mozilla Gecko • Build {BUILD_COMMIT}"
                 ));
             });
             ui.spacer();
@@ -2503,7 +2443,7 @@ fn render_about_section(
         ui.horizontal(|ui| {
             ui.spacing = 8.0;
             ui.label(&format!(
-                "Liquid Glass Components: {LIQUID_GLASS_AUTHOR} (rust-glass)"
+                "Liquid Glass UI Framework: {LIQUID_GLASS_AUTHOR} (rust-glass)"
             ));
             ui.spacer();
             if ui
@@ -2521,6 +2461,9 @@ fn render_about_section(
                 });
             }
         });
+        ui.caption(
+            "Special thanks to MasterKPG for creating rust-glass — the open-source Rust + wgpu optical shader framework powering Aether Browser's wallpaper blur, crystal edge refraction, spring-physics animations, and desktop UI controls.",
+        );
     });
 
     // 4. Changelog Card (shows ONLY 2 latest versions by default; rest in expandable module)

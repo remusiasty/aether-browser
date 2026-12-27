@@ -20,6 +20,8 @@ pub const REPO_API_RELEASES_LATEST: &str =
     "https://api.github.com/repos/remusiasty/aether-browser/releases/latest";
 pub const REPO_API_MAIN_COMMIT: &str =
     "https://api.github.com/repos/remusiasty/aether-browser/commits/main";
+pub const REPO_API_TAGS: &str =
+    "https://api.github.com/repos/remusiasty/aether-browser/tags?per_page=10";
 
 /// Upstream Liquid Glass UI components attribution.
 pub const LIQUID_GLASS_AUTHOR: &str = "MasterKPG";
@@ -34,13 +36,24 @@ pub struct ChangelogEntry {
 }
 
 /// Complete ordered release history (newest first).
-/// Increment x.x.+1 on each subsequent release until the next milestone.
-pub const CHANGELOG: &[ChangelogEntry] = &[ChangelogEntry {
-    version: "0.1.0",
-    date: "2026-12-27",
-    title: "Initial release",
-    notes: &["Initial release"],
-}];
+pub const CHANGELOG: &[ChangelogEntry] = &[
+    ChangelogEntry {
+        version: "0.1.0-fix",
+        date: "2026-12-27",
+        title: "Self-Update & Appearance Polish",
+        notes: &[
+            "Promoted Wallpaper Blur (System Blur / Dark Blur / Light Blur) as the primary appearance style ahead of Classic Solid modes",
+            "Cleaned up About & Updates attribution for MasterKPG (rust-glass) and removed redundant settings notices",
+            "Added seamless in-place silent update & relaunch flow plus tag fallback detection",
+        ],
+    },
+    ChangelogEntry {
+        version: "0.1.0",
+        date: "2026-12-27",
+        title: "Initial release",
+        notes: &["Initial release"],
+    },
+];
 
 /// Splits changelog entries into `(recent_two, older_rest)` so UI shows only Current & Previous by default.
 pub fn split_changelog(entries: &[ChangelogEntry]) -> (&[ChangelogEntry], &[ChangelogEntry]) {
@@ -48,36 +61,53 @@ pub fn split_changelog(entries: &[ChangelogEntry]) -> (&[ChangelogEntry], &[Chan
     (&entries[..split_idx], &entries[split_idx..])
 }
 
-/// Parses `vX.Y.Z` / `X.Y.Z` into `(major, minor, patch)`.
-pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let clean = raw
-        .trim()
-        .trim_start_matches('v')
-        .trim_start_matches('V')
-        .split(['-', '+'])
-        .next()?
-        .trim();
-    let mut parts = clean.split('.');
+/// Parses `vX.Y.Z[-suffix]` into `(major, minor, patch, suffix_rank)` so post-release hotfixes like
+/// `0.1.0-fix` compare newer than `0.1.0` while pre-releases (`-alpha`, `-beta`, `-rc`) sort older.
+pub fn parse_version_rank(raw: &str) -> Option<(u64, u64, u64, i32)> {
+    let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let without_meta = trimmed.split('+').next()?.trim();
+    let (core, suffix_opt) = match without_meta.split_once('-') {
+        Some((c, s)) => (c.trim(), Some(s.trim().to_ascii_lowercase())),
+        None => (without_meta, None),
+    };
+    let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+
+    let suffix_rank = match suffix_opt.as_deref() {
+        None | Some("") => 0,
+        Some(s)
+            if s.starts_with("fix")
+                || s.starts_with("hotfix")
+                || s.starts_with("patch")
+                || s.starts_with("rev") =>
+        {
+            let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+            digits.parse::<i32>().unwrap_or(1).max(1)
+        }
+        Some(s) if s.starts_with("alpha") => -3,
+        Some(s) if s.starts_with("beta") => -2,
+        Some(_) => -1,
+    };
+
+    Some((major, minor, patch, suffix_rank))
 }
 
 /// Returns `true` when `candidate` is strictly newer than `current`.
 pub fn is_newer_version(candidate: &str, current: &str) -> bool {
-    match (parse_semver_tuple(candidate), parse_semver_tuple(current)) {
+    match (parse_version_rank(candidate), parse_version_rank(current)) {
         (Some(c), Some(cur)) => c > cur,
         _ => false,
     }
 }
 
-/// Computes the next patch increment (`x.x.+1`, e.g. `0.1.0 -> 0.1.1`).
+/// Computes the next patch increment (`x.x.+1`, e.g. `0.1.0 -> 0.1.1`, `0.1.0-fix -> 0.1.1`).
 pub fn next_patch_version(current: &str) -> Option<String> {
-    let (maj, min, pat) = parse_semver_tuple(current)?;
+    let (maj, min, pat, _) = parse_version_rank(current)?;
     Some(format!("{maj}.{min}.{}", pat + 1))
 }
 
@@ -86,14 +116,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_v0_1_0_initial_release_and_patch_increment() {
-        assert_eq!(APP_VERSION, "0.1.0");
-        assert_eq!(CHANGELOG.len(), 1);
-        assert_eq!(CHANGELOG[0].version, "0.1.0");
-        assert_eq!(CHANGELOG[0].notes, &["Initial release"]);
+    fn exposes_v0_1_0_fix_ordering_and_patch_increment() {
+        assert_eq!(APP_VERSION, "0.1.0-fix");
+        assert_eq!(CHANGELOG.len(), 2);
+        assert_eq!(CHANGELOG[0].version, "0.1.0-fix");
+        assert_eq!(CHANGELOG[1].version, "0.1.0");
+        assert_eq!(CHANGELOG[1].notes, &["Initial release"]);
         assert_eq!(next_patch_version("0.1.0").as_deref(), Some("0.1.1"));
-        assert!(is_newer_version("v0.1.1", "0.1.0"));
-        assert!(!is_newer_version("0.1.0", "0.1.0"));
+        assert_eq!(next_patch_version("0.1.0-fix").as_deref(), Some("0.1.1"));
+        assert!(is_newer_version("0.1.0-fix", "0.1.0"));
+        assert!(is_newer_version("v0.1.0-fix", "0.1.0"));
+        assert!(is_newer_version("v0.1.0-fix2", "0.1.0-fix"));
+        assert!(is_newer_version("v0.1.1", "0.1.0-fix"));
+        assert!(!is_newer_version("0.1.0-beta", "0.1.0"));
+        assert!(!is_newer_version("0.1.0-fix", "0.1.0-fix"));
         assert!(!is_newer_version("0.0.9", "0.1.0"));
     }
 

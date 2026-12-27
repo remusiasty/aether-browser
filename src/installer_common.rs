@@ -314,7 +314,28 @@ where
             ));
         }
 
-        fs::write(&dest, &out_bytes).map_err(|e| format!("Write {}: {e}", dest.display()))?;
+        let mut written = false;
+        for attempt in 0..20 {
+            match fs::write(&dest, &out_bytes) {
+                Ok(()) => {
+                    written = true;
+                    break;
+                }
+                Err(e)
+                    if attempt < 19
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                        ) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => return Err(format!("Write {}: {e}", dest.display())),
+            }
+        }
+        if !written {
+            return Err(format!("Timed out replacing {}", dest.display()));
+        }
         on_progress(idx + 1, total, &entry.rel_path);
     }
     Ok(total)
@@ -976,6 +997,7 @@ pub mod win {
             .args(["-NoProfile", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
+        std::thread::sleep(std::time::Duration::from_millis(350));
     }
 }
 
