@@ -404,12 +404,15 @@ pub fn check_github_updates(
             }
             Err(e) => err_notes.push(e),
         },
-        Ok((404, _)) | Ok((409, _)) => {
+        Ok((404, _)) | Ok((409, _)) | Ok((422, _)) => {
             if channel != UpdateChannel::Main {
                 if latest_release.is_none() {
                     release_note = format!(
                         "Branch '{branch_name}' has no commits pushed on remusiasty/aether-browser yet (running v{APP_VERSION})."
                     );
+                } else {
+                    release_note
+                        .push_str(&format!(" • Branch '{branch_name}' has no commits yet."));
                 }
             } else if latest_release.is_none() {
                 release_note = format!(
