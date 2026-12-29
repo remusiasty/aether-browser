@@ -16,14 +16,15 @@ if ($cargoText -match '(?m)^display_version\s*=\s*"([^"]+)"') {
 }
 
 if (-not $SkipCargoBuild) {
-    cargo build --release --offline --bins
+    cargo build --release --offline --lib --bins
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build --release --bins failed with exit $LASTEXITCODE"
+        throw "cargo build --release --offline --lib --bins failed with exit $LASTEXITCODE"
     }
 }
 
 $ReleaseDir = Join-Path $RepoRoot "target\release"
 $BrowserExe = Join-Path $ReleaseDir "aether-browser.exe"
+$CoreDll = Join-Path $ReleaseDir "aether_browser_core.dll"
 $SetupStubExe = Join-Path $ReleaseDir "aether-setup.exe"
 $UninstallExe = Join-Path $ReleaseDir "aether-uninstall.exe"
 $PackagerExe = Join-Path $ReleaseDir "aether-packager.exe"
@@ -31,7 +32,7 @@ $GeckoBinSrc = Join-Path $RepoRoot "engine\obj-gecko\dist\bin"
 $GeckoAppSrc = Join-Path $RepoRoot "engine\gecko\app"
 $IcoSrc = Join-Path $RepoRoot "liquid-glass\aether.ico"
 
-foreach ($req in @($BrowserExe, $SetupStubExe, $UninstallExe, $PackagerExe, $GeckoBinSrc, $GeckoAppSrc)) {
+foreach ($req in @($BrowserExe, $CoreDll, $SetupStubExe, $UninstallExe, $PackagerExe, $GeckoBinSrc, $GeckoAppSrc)) {
     if (-not (Test-Path $req)) {
         throw "Missing required build artifact: $req"
     }
@@ -44,8 +45,9 @@ if (Test-Path $StageDir) {
 }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-# 1. Core stripped browser & uninstaller executables (no PDB/debug/dev binaries)
+# 1. Core stripped browser, host DLL, & uninstaller executables (no PDB/debug/dev binaries)
 Copy-Item -Force $BrowserExe (Join-Path $StageDir "aether-browser.exe")
+Copy-Item -Force $CoreDll (Join-Path $StageDir "aether_browser_core.dll")
 Copy-Item -Force $UninstallExe (Join-Path $StageDir "uninstall.exe")
 if (Test-Path $IcoSrc) {
     Copy-Item -Force $IcoSrc (Join-Path $StageDir "aether.ico")
