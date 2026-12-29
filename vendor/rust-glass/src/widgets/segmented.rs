@@ -6,7 +6,7 @@ use crate::color::Color;
 use crate::context::{Cursor, Id, Response, Sense};
 use crate::geometry::{Rect, lerp, vec2};
 use crate::icon::Icon;
-use crate::input::Key;
+use crate::input::{Key, SLOP};
 use crate::material::Corner;
 use crate::paint::Feather;
 use crate::text::{TextStyle, Weight};
@@ -242,6 +242,7 @@ impl Widget for Segmented<'_> {
             crate::widgets::thumb::ThumbDrag {
                 target: None,
                 moved: false,
+                max_dx: 0.0,
             }
         };
         let nearest = |x: f32| {
@@ -255,13 +256,23 @@ impl Widget for Segmented<'_> {
         };
         if ui.enabled && r.released {
             let p = r.pointer.map_or(d.pos.value + ox, |p| p.x);
-            *self.selected = if drag.moved {
-                nearest(d.pos.value)
+            let clicked_cell = cells
+                .iter()
+                .position(|c| p >= c.min.x && p < c.max.x)
+                .unwrap_or_else(|| nearest(p - ox));
+            let press_x = ui.ctx.input.press_origin.x;
+            let pressed_cell = cells
+                .iter()
+                .position(|c| press_x >= c.min.x && press_x < c.max.x)
+                .unwrap_or_else(|| nearest(press_x - ox));
+            *self.selected = if drag.moved && pressed_cell == before {
+                if (p - press_x).abs() > SLOP * 2.0 {
+                    clicked_cell
+                } else {
+                    nearest(d.pos.value)
+                }
             } else {
-                cells
-                    .iter()
-                    .position(|c| p >= c.min.x && p < c.max.x)
-                    .unwrap_or(nearest(p - ox))
+                clicked_cell
             };
         }
         if ui.enabled && r.focused {

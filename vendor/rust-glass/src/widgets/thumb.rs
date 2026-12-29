@@ -22,6 +22,8 @@ pub(crate) struct ThumbDrag {
     /// The press moved further than a tap may, even if it came back. Still
     /// set in the frame it is released.
     pub moved: bool,
+    /// Peak horizontal distance reached from `press_origin` during this press.
+    pub max_dx: f32,
 }
 
 /// Where the thumb is being dragged, shared by all controls with one.
@@ -42,6 +44,7 @@ pub(crate) fn drag_target(
         off: f32,
         on: bool,
         moved: bool,
+        max_dx: f32,
     }
     let mut g: Grab = ctx.get(id);
     let mut out = None;
@@ -53,12 +56,15 @@ pub(crate) fn drag_target(
                 off: 0.0,
                 on: true,
                 moved: false,
+                max_dx: 0.0,
             };
             if (p.x - ox - pos).abs() < limit * 2.5 {
                 g.off = p.x - ox - pos;
             }
         }
-        g.moved |= (p.x - ctx.input.press_origin.x).abs() > SLOP;
+        let dx = (p.x - ctx.input.press_origin.x).abs();
+        g.max_dx = g.max_dx.max(dx);
+        g.moved |= dx > SLOP;
         if g.on {
             let x = p.x - ox - g.off;
             let inside = within(x, lo, hi);
@@ -71,6 +77,7 @@ pub(crate) fn drag_target(
     ThumbDrag {
         target: out,
         moved: g.moved,
+        max_dx: g.max_dx,
     }
 }
 

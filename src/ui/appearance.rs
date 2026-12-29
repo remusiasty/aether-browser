@@ -465,6 +465,7 @@ pub fn sync_theme_to_glass(
             inner_shadow: 0.0,
             tint: exp_tint,
             tint_follow: 0.25,
+            shadow_tint: 0.0,
             ..Material::REGULAR
         };
         ctx.theme.thick = Material {
@@ -490,6 +491,7 @@ pub fn sync_theme_to_glass(
             shadow: 0.16,
             tint: exp_tint,
             tint_follow: 0.25,
+            shadow_tint: 0.0,
             ..Material::THICK
         };
         ctx.theme.clear = Material {
@@ -707,29 +709,33 @@ pub fn sync_theme_to_glass(
         light_range: (0.48, 0.992),
         rim: rim_strength * 0.85,
         rim_base: 0.36,
-        dark_edge: 0.32,
+        dark_edge: 0.28,
         edge_sides: 1.0,
-        light_spill: 0.08 + edge_refract * 0.12,
-        inner_glow: 0.18 + edge_refract * 0.24,
+        saturation: 0.92,
+        light_spill: 0.0,
+        inner_glow: 0.14 + edge_refract * 0.18,
+        shadow_tint: 0.0,
         ..Material::REGULAR
     };
 
     ctx.theme.thick = Material {
         refraction: refraction_px,
         depth: depth_px,
-        outer_refraction: 3.0 + edge_refract * 3.0,
-        outer_depth: 4.5,
+        outer_refraction: 2.2 + edge_refract * 2.2,
+        outer_depth: 4.0,
         dispersion,
-        blur: blur_px,
+        blur: blur_px.max(24.0),
+        saturation: 0.90,
         dark_range: (lo_dark, hi_dark),
         light_range: (0.50, 0.992),
         rim: rim_strength,
         rim_base: 0.38,
-        dark_edge: 0.36,
+        dark_edge: 0.28,
         edge_sides: 1.0,
-        light_spill: 0.10 + edge_refract * 0.14,
-        inner_glow: 0.20 + edge_refract * 0.26,
+        light_spill: 0.0,
+        inner_glow: 0.16 + edge_refract * 0.18,
         shadow: 0.14 + opacity * 0.12,
+        shadow_tint: 0.0,
         ..Material::THICK
     };
     ctx.theme.clear = ctx.theme.regular;

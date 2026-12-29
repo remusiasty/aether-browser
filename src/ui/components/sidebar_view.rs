@@ -3591,7 +3591,7 @@ fn bordered_icon_button(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_pin_grid_rows;
+    use super::*;
 
     #[test]
     fn favorite_pin_grid_balances_rows_and_scales_tile_height() {
@@ -3603,5 +3603,110 @@ mod tests {
         let (rows9, h9) = compute_pin_grid_rows(9, 280.0);
         assert_eq!(rows9, vec![3, 3, 3]);
         assert!(h1 >= h5 && h5 >= h9);
+    }
+
+    #[test]
+    fn sidebar_bottom_nav_segments_all_respond_to_clicks() -> anyhow::Result<()> {
+        use rust_glass::input::Event;
+        let mut ctx = Context::new();
+        let db = crate::storage::Database::open_in_memory()?;
+        let tmp = std::env::temp_dir().join(format!("aether-sb-ut-{}", uuid::Uuid::new_v4()));
+        let profile = crate::browser::BrowserProfile::from_root("test", &tmp);
+        let mut state = crate::core::lifecycle::bootstrap_state(&db, profile)?;
+        state.sidebar.visible = true;
+        state.sidebar.sidebar_enabled = true;
+
+        let tab_favs = HashMap::new();
+        let host_favs = HashMap::new();
+        let mut url_in = String::new();
+        let mut pn_in = String::new();
+        let mut pu_in = String::new();
+        let sb_rect = rect(10.0, 40.0, 290.0, 760.0);
+
+        // Warmup frames so layout & `ui.bottom` settle.
+        for f in 0..4 {
+            ctx.begin_frame(vec2(1280.0, 800.0), 1.0, (f as f64) * 0.016, &[]);
+            let _ = render_sidebar(
+                &mut ctx,
+                SidebarProps {
+                    rect: sb_rect,
+                    state: &state,
+                    tab_favicons: &tab_favs,
+                    host_favicons: &host_favs,
+                    closing_tabs: &[],
+                    show_top_chrome: true,
+                    can_go_back: false,
+                    can_go_forward: false,
+                    is_loading: false,
+                    adblock_rule_count: 0,
+                    focus_url_requested: false,
+                    download_pulse_t: 0.0,
+                },
+                SidebarInputs {
+                    url_input: &mut url_in,
+                    panel_name_input: &mut pn_in,
+                    panel_url_input: &mut pu_in,
+                },
+            );
+            ctx.end_frame();
+        }
+
+        let seg_w = sb_rect.width() - 24.0;
+        let cell_w = seg_w / 5.0;
+        let click_y = sb_rect.max.y - 29.0;
+        let expected = [
+            SidebarSection::Bookmarks,
+            SidebarSection::History,
+            SidebarSection::Downloads,
+            SidebarSection::WebPanels,
+            SidebarSection::Tabs,
+        ];
+        let cell_indices = [1usize, 2, 3, 4, 0];
+        let mut t = 0.2;
+        for (i, want_sec) in expected.iter().enumerate() {
+            let cx = sb_rect.min.x + 12.0 + cell_w * (cell_indices[i] as f32 + 0.5);
+            for events in [
+                vec![Event::PointerMoved(vec2(cx, click_y))],
+                vec![Event::PointerDown],
+                vec![Event::PointerUp],
+            ] {
+                t += 0.016;
+                ctx.begin_frame(vec2(1280.0, 800.0), 1.0, t, &events);
+                let out = render_sidebar(
+                    &mut ctx,
+                    SidebarProps {
+                        rect: sb_rect,
+                        state: &state,
+                        tab_favicons: &tab_favs,
+                        host_favicons: &host_favs,
+                        closing_tabs: &[],
+                        show_top_chrome: true,
+                        can_go_back: false,
+                        can_go_forward: false,
+                        is_loading: false,
+                        adblock_rule_count: 0,
+                        focus_url_requested: false,
+                        download_pulse_t: 0.0,
+                    },
+                    SidebarInputs {
+                        url_input: &mut url_in,
+                        panel_name_input: &mut pn_in,
+                        panel_url_input: &mut pu_in,
+                    },
+                );
+                ctx.end_frame();
+                for cmd in out.commands {
+                    if let AppCommand::SelectSidebarSection(s) = cmd {
+                        state.sidebar.select_section(s);
+                    }
+                }
+            }
+            assert_eq!(
+                state.sidebar.active_section, *want_sec,
+                "Clicking sidebar bottom cell {} failed to switch section to {want_sec:?} (active={:?})",
+                cell_indices[i], state.sidebar.active_section
+            );
+        }
+        Ok(())
     }
 }

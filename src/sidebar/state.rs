@@ -18,12 +18,14 @@ pub struct SidebarState {
     pub hover_open: bool,
     pub width: f32,
     pub active_section: SidebarSection,
+    pub default_section: SidebarSection,
     pub compact_tabs: bool,
     pub active_web_panel_id: Option<String>,
 }
 
 impl SidebarState {
     pub fn from_config(cfg: &SidebarConfig) -> Self {
+        let def = cfg.default_section.normalized();
         Self {
             sidebar_enabled: cfg.sidebar_enabled,
             visible: cfg.visible,
@@ -32,7 +34,8 @@ impl SidebarState {
             show_top_tabs: cfg.show_top_tabs,
             hover_open: false,
             width: cfg.clamped_width(),
-            active_section: cfg.default_section.normalized(),
+            active_section: def,
+            default_section: def,
             compact_tabs: cfg.compact_tabs,
             active_web_panel_id: None,
         }
@@ -48,7 +51,7 @@ impl SidebarState {
             width: self
                 .width
                 .clamp(SidebarConfig::MIN_WIDTH, SidebarConfig::MAX_WIDTH),
-            default_section: self.active_section.normalized(),
+            default_section: self.default_section.normalized(),
             compact_tabs: self.compact_tabs,
         }
     }

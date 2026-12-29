@@ -229,6 +229,22 @@ impl GeckoEngineHost {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, mpsc::UnboundedReceiver<EngineCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let host = Self {
+            child: None,
+            #[cfg(target_os = "windows")]
+            _job: None,
+            stdin_tx: Some(cmd_tx),
+            readers: Arc::new(Mutex::new(HashMap::new())),
+            status: EngineStatus::Running {
+                gecko_version: "test".to_owned(),
+            },
+        };
+        (host, cmd_rx)
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn spawn(
         paths: &GeckoRuntimePaths,
@@ -2889,6 +2905,497 @@ mod tests {
         assert!(
             msg_received,
             "Expected extension popup tabs.query + tabs.sendMessage to update tab title (saw titles: {diag_titles:?})"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_mv3_extension_action_popup_opens_and_queries_tabs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-mv3-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+        let ext_dir = profile_dir.join("sample-mv3-ext");
+        std::fs::create_dir_all(&ext_dir)?;
+        let ext_id = "aether-mv3-ext@example.org";
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            format!(
+                r#"{{
+  "manifest_version": 3,
+  "name": "Aether MV3 Test",
+  "version": "1.0",
+  "browser_specific_settings": {{ "gecko": {{ "id": "{ext_id}" }} }},
+  "permissions": ["tabs", "activeTab"],
+  "action": {{ "default_title": "MV3 Run", "default_popup": "popup.html" }},
+  "content_scripts": [{{
+    "matches": ["http://127.0.0.1/*"],
+    "js": ["content.js"],
+    "run_at": "document_idle"
+  }}]
+}}"#
+            ),
+        )?;
+        std::fs::write(
+            ext_dir.join("content.js"),
+            "browser.runtime.onMessage.addListener((msg) => { if (msg && msg.mv3) { document.title = 'MV3_OK=' + msg.mv3; return Promise.resolve({ ok: true }); } });",
+        )?;
+        std::fs::write(
+            ext_dir.join("popup.html"),
+            "<!doctype html><html><head><title>MV3POP</title></head><body><script src='popup.js'></script></body></html>",
+        )?;
+        std::fs::write(
+            ext_dir.join("popup.js"),
+            "(async () => { try { const tabs = await chrome.tabs.query({ active: true, currentWindow: true }); if (tabs && tabs[0]) { await chrome.tabs.sendMessage(tabs[0].id, { mv3: 'works' }); } } catch (e) { document.title = 'MV3_ERR=' + e; } })();",
+        )?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let body = "<!doctype html><html><head><title>BEFORE_MV3</title></head><body>MV3Host</body></html>";
+        let html = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut sock = stream;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(html.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        host.send(EngineCommand::InstallExtension {
+            path: ext_dir.to_string_lossy().into_owned(),
+        })?;
+        let mut ext_installed = false;
+        let wait_ext = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < wait_ext {
+            match rx.try_recv() {
+                Ok(EngineEvent::ExtensionsUpdated { extensions })
+                    if extensions
+                        .iter()
+                        .any(|e| e.id == ext_id && e.enabled && e.has_popup) =>
+                {
+                    ext_installed = true;
+                    break;
+                }
+                Ok(EngineEvent::ExtensionError { message }) => {
+                    return Err(format!("MV3 install error: {message}").into());
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            ext_installed,
+            "Unpacked MV3 extension failed to install/enable"
+        );
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "mv3-tab-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        host.send(EngineCommand::SetActive {
+            session_id: "mv3-tab-1".to_owned(),
+            active: true,
+        })?;
+
+        let mut loaded = false;
+        let wait_tab = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < wait_tab {
+            if let Ok(EngineEvent::LoadingChanged {
+                session_id,
+                is_loading: false,
+            }) = rx.try_recv()
+                && session_id == "mv3-tab-1"
+            {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(loaded, "MV3 tab failed to load");
+        std::thread::sleep(Duration::from_millis(250));
+
+        host.send(EngineCommand::TriggerExtensionAction {
+            id: ext_id.to_owned(),
+        })?;
+        let mut popup_info: Option<(String, String)> = None;
+        let wait_pop = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < wait_pop {
+            match rx.try_recv() {
+                Ok(EngineEvent::ExtensionPopupOpen {
+                    extension_id, url, ..
+                }) if extension_id == ext_id => {
+                    popup_info = Some((extension_id, url));
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                Err(_) => break,
+            }
+        }
+        let (pop_ext_id, pop_url) =
+            popup_info.ok_or("Expected ExtensionPopupOpen for MV3 action extension")?;
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "mv3-pop-1".to_owned(),
+            width: 440,
+            height: 560,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(pop_url),
+            is_extension_popup: true,
+            extension_id: Some(pop_ext_id),
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+
+        let mut msg_received = false;
+        let mut diag_titles = Vec::new();
+        let wait_msg = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_msg {
+            match rx.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title }) => {
+                    diag_titles.push(format!("{session_id}:{title}"));
+                    if session_id == "mv3-tab-1" && title == "MV3_OK=works" {
+                        msg_received = true;
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            msg_received,
+            "Expected MV3 popup to open and communicate with active tab (saw titles: {diag_titles:?})"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_permission_prompts_and_notifications_work() -> Result<(), Box<dyn std::error::Error>> {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-perm-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let body = r#"<!doctype html><html><head><title>PERM_WAIT</title></head><body>
+<script>
+(async () => {
+  try {
+    const persisted = await navigator.storage.persist();
+    document.title = 'PERSIST=' + persisted;
+  } catch (e) {
+    document.title = 'PERSIST_ERR=' + e;
+  }
+})();
+</script></body></html>"#;
+        let html = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut sock = stream;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(html.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+        let mut ready = false;
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < ready_deadline {
+            if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "perm-tab-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        host.send(EngineCommand::SetActive {
+            session_id: "perm-tab-1".to_owned(),
+            active: true,
+        })?;
+
+        let mut saw_prompt = false;
+        let mut saw_granted = false;
+        let wait_perm = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < wait_perm {
+            match rx.try_recv() {
+                Ok(EngineEvent::PermissionPrompt {
+                    request_id,
+                    permission,
+                    ..
+                }) if permission == "persistent-storage" => {
+                    saw_prompt = true;
+                    host.send(EngineCommand::RespondPermissionPrompt {
+                        request_id,
+                        allow: true,
+                        remember: true,
+                    })?;
+                }
+                Ok(EngineEvent::TitleChanged { session_id, title })
+                    if session_id == "perm-tab-1" && title == "PERSIST=true" =>
+                {
+                    saw_granted = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_prompt,
+            "Expected persistent-storage PermissionPrompt from Gecko"
+        );
+        assert!(
+            saw_granted,
+            "Expected navigator.storage.persist() -> true after Allow"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_pinned_tab_close_wake_produces_frames_and_loads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-pinwake-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let body = "<!doctype html><html><head><title>PIN_READY</title></head><body style='margin:0;background:#1e40af;color:#fff'>PinnedPage</body></html>";
+        let html = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(6) {
+                let mut sock = stream;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(html.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+        let mut ready = false;
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < ready_deadline {
+            if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        let url = format!("http://127.0.0.1:{port}/");
+        host.send(EngineCommand::CreateSession {
+            session_id: "pin-tab-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(url.clone()),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        host.send(EngineCommand::SetActive {
+            session_id: "pin-tab-1".to_owned(),
+            active: true,
+        })?;
+
+        let mut scratch = Vec::new();
+        let mut got_first_frame = false;
+        let mut first_loaded = false;
+        let wait1 = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < wait1 {
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::LoadingChanged {
+                    session_id,
+                    is_loading: false,
+                } = ev
+                    && session_id == "pin-tab-1"
+                {
+                    first_loaded = true;
+                }
+            }
+            if host.poll_frame_update("pin-tab-1", &mut scratch).is_some() {
+                got_first_frame = true;
+            }
+            if first_loaded && got_first_frame {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            first_loaded && got_first_frame,
+            "Initial pinned tab failed: loaded={first_loaded} frame={got_first_frame}"
+        );
+
+        // Simulate Ctrl+W on pinned tab -> suspend & open Blank tab -> Ctrl+W on Blank -> wake pinned tab.
+        host.send(EngineCommand::DestroySession {
+            session_id: "pin-tab-1".to_owned(),
+        })?;
+        host.remove_session_reader("pin-tab-1");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "blank-tab-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some("about:blank".to_owned()),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        host.send(EngineCommand::SetActive {
+            session_id: "blank-tab-1".to_owned(),
+            active: true,
+        })?;
+        std::thread::sleep(Duration::from_millis(120));
+
+        host.send(EngineCommand::DestroySession {
+            session_id: "blank-tab-1".to_owned(),
+        })?;
+        host.remove_session_reader("blank-tab-1");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "pin-tab-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(url),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        host.send(EngineCommand::SetActive {
+            session_id: "blank-tab-1".to_owned(),
+            active: false,
+        })?;
+        host.send(EngineCommand::SetActive {
+            session_id: "pin-tab-1".to_owned(),
+            active: true,
+        })?;
+        host.send(EngineCommand::Resize {
+            session_id: "pin-tab-1".to_owned(),
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+        })?;
+
+        let mut wake_loaded = false;
+        let mut wake_frame = false;
+        let mut wake_title = false;
+        let wait2 = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < wait2 {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    EngineEvent::LoadingChanged {
+                        session_id,
+                        is_loading: false,
+                    } if session_id == "pin-tab-1" => wake_loaded = true,
+                    EngineEvent::TitleChanged { session_id, title }
+                        if session_id == "pin-tab-1" && title == "PIN_READY" =>
+                    {
+                        wake_title = true;
+                    }
+                    _ => {}
+                }
+            }
+            if host.poll_frame_update("pin-tab-1", &mut scratch).is_some() {
+                wake_frame = true;
+            }
+            if wake_loaded && wake_frame && wake_title {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            wake_loaded && wake_frame && wake_title,
+            "Woken pinned tab failed to finish/render: loaded={wake_loaded} frame={wake_frame} title={wake_title}"
         );
 
         host.shutdown();

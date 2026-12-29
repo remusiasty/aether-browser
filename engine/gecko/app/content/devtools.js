@@ -247,17 +247,47 @@ window.addEventListener(
     let loadedReported = false;
     let shuttingDownByHost = false;
     let closeHooked = false;
-    const pollHandle = window.setInterval(() => {
+    let cachedToolbox = null;
+    let pollHandle = null;
+
+    const reportToolboxError = (doc) => {
       try {
-        if (!closeHooked) {
-          const { gDevTools } = ChromeUtils.importESModule(
-            "resource://devtools/shared/loader/Loader.sys.mjs"
-          ).require("devtools/client/framework/devtools");
-          const toolboxes = Array.from(gDevTools._toolboxes?.values?.() || []);
-          const mine = toolboxes.find(
-            (tb) => tb?.win === browser.contentWindow || tb?.doc === browser.contentDocument
-          );
-          if (mine) {
+        const errMount = doc?.getElementById("toolbox-error-mount");
+        let errText = errMount ? String(errMount.textContent || "").trim() : "";
+        if (!errText && doc?.querySelector?.(".devtools-error-page")) {
+          errText = String(doc.querySelector(".devtools-error-page")?.textContent || "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 600);
+        }
+        if (errText && errText !== lastError) {
+          lastError = errText;
+          sendEvent(aetherHost, {
+            event: "engine_error",
+            message: `DevTools target error: ${errText}`,
+          });
+        }
+        return errText;
+      } catch (e) {
+        return "";
+      }
+    };
+
+    const tryFindToolbox = () => {
+      if (cachedToolbox) {
+        return cachedToolbox;
+      }
+      try {
+        const { gDevTools } = ChromeUtils.importESModule(
+          "resource://devtools/shared/loader/Loader.sys.mjs"
+        ).require("devtools/client/framework/devtools");
+        const toolboxes = Array.from(gDevTools._toolboxes?.values?.() || []);
+        const mine = toolboxes.find(
+          (tb) => tb?.win === browser.contentWindow || tb?.doc === browser.contentDocument
+        );
+        if (mine) {
+          cachedToolbox = mine;
+          if (!closeHooked) {
             closeHooked = true;
             mine.once("destroy", () => {
               if (!shuttingDownByHost) {
@@ -270,29 +300,17 @@ window.addEventListener(
           }
         }
       } catch (e) {}
+      return cachedToolbox;
+    };
+
+    pollHandle = window.setInterval(() => {
       try {
+        tryFindToolbox();
         const doc = browser.contentDocument;
         if (!doc) {
           return;
         }
-        const errMount = doc.getElementById("toolbox-error-mount");
-        let errText = errMount ? String(errMount.textContent || "").trim() : "";
-        const docText = String(doc.documentElement?.textContent || "").trim();
-        if (
-          !errText &&
-          (docText.includes("The Web Developer Tools panel has crashed") ||
-            docText.includes("NS_ERROR_") ||
-            doc.querySelector(".devtools-error-page"))
-        ) {
-          errText = docText.replace(/\s+/g, " ").slice(0, 600);
-        }
-        if (errText && errText !== lastError) {
-          lastError = errText;
-          sendEvent(aetherHost, {
-            event: "engine_error",
-            message: `DevTools target error: ${errText}`,
-          });
-        }
+        const errText = reportToolboxError(doc);
         const title = String(doc.title || "").trim();
         if (title && title !== lastTitle) {
           lastTitle = title;
@@ -302,37 +320,49 @@ window.addEventListener(
             title,
           });
         }
-        const toolbarMount = doc.getElementById("toolbox-toolbar-mount");
-        const deck = doc.getElementById("toolbox-deck");
-        const panelFrames = Array.from(
-          doc.querySelectorAll(".toolbox-panel-iframe, iframe[id^='toolbox-panel-iframe-'], browser.toolbox-panel-iframe")
-        );
-        const hasPanelReady = panelFrames.some((frame) => {
-          try {
-            return (
-              frame.contentDocument?.readyState === "complete" &&
-              (frame.contentDocument?.body?.childElementCount || 0) > 0
-            );
-          } catch (e) {
-            return false;
+        if (!loadedReported) {
+          const toolbarMount = doc.getElementById("toolbox-toolbar-mount");
+          const panelFrames = Array.from(
+            doc.querySelectorAll(
+              ".toolbox-panel-iframe, iframe[id^='toolbox-panel-iframe-'], browser.toolbox-panel-iframe"
+            )
+          );
+          const hasPanelReady = panelFrames.some((frame) => {
+            try {
+              return (
+                frame.contentDocument?.readyState === "complete" &&
+                (frame.contentDocument?.body?.childElementCount || 0) > 0
+              );
+            } catch (e) {
+              return false;
+            }
+          });
+          if (errText || (toolbarMount?.childElementCount > 0 && hasPanelReady)) {
+            loadedReported = true;
+            sendEvent(aetherHost, {
+              event: "loading_changed",
+              session_id: sessionId,
+              is_loading: false,
+            });
           }
-        });
-        if (!loadedReported && (errText || (toolbarMount?.childElementCount > 0 && hasPanelReady))) {
-          loadedReported = true;
-          sendEvent(aetherHost, {
-            event: "loading_changed",
-            session_id: sessionId,
-            is_loading: false,
-          });
-        } else if (!loadedReported && doc.readyState === "complete" && toolbarMount && deck && errText) {
-          sendEvent(aetherHost, {
-            event: "loading_changed",
-            session_id: sessionId,
-            is_loading: false,
-          });
+        }
+        // Once initialized and destroy hook is wired, stop polling DOM so editing/typing stays 100% responsive.
+        if (loadedReported && closeHooked && pollHandle) {
+          window.clearInterval(pollHandle);
+          pollHandle = null;
+          try {
+            const errMount = doc.getElementById("toolbox-error-mount");
+            if (errMount && typeof MutationObserver === "function") {
+              new MutationObserver(() => reportToolboxError(doc)).observe(errMount, {
+                childList: true,
+                subtree: true,
+                characterData: true,
+              });
+            }
+          } catch (e) {}
         }
       } catch (e) {}
-    }, 60);
+    }, 120);
 
     const ctrl = {
       getDevToolsState() {
@@ -387,6 +417,16 @@ window.addEventListener(
             } catch (e) {}
             break;
           }
+          case "select_tool": {
+            const tb = tryFindToolbox();
+            const wanted = String(subCmd.tool_id || "inspector");
+            if (tb?.selectTool) {
+              try {
+                tb.selectTool(wanted, "aether_command");
+              } catch (e) {}
+            }
+            break;
+          }
           case "set_active":
           case "set_focus":
             if (subCmd.active || subCmd.focused) {
@@ -394,7 +434,10 @@ window.addEventListener(
                 if (Services.focus.activeWindow !== window) {
                   window.focus();
                 }
-                if (!browser.contentDocument?.hasFocus?.()) {
+                const fw = Services.focus.focusedWindow;
+                const insideDevTools =
+                  fw && (fw === browser.contentWindow || fw.top === browser.contentWindow);
+                if (!insideDevTools) {
                   browser.focus();
                 }
               } catch (e) {}
@@ -411,7 +454,10 @@ window.addEventListener(
                 if (Services.focus.activeWindow !== window) {
                   window.focus();
                 }
-                if (!browser.contentDocument?.hasFocus?.()) {
+                const fw = Services.focus.focusedWindow;
+                const insideDevTools =
+                  fw && (fw === browser.contentWindow || fw.top === browser.contentWindow);
+                if (!insideDevTools) {
                   browser.focus();
                 }
               } catch (e) {}
@@ -506,7 +552,10 @@ window.addEventListener(
           Services.console.unregisterListener(consoleListener);
         } catch (e) {}
         try {
-          window.clearInterval(pollHandle);
+          if (pollHandle) {
+            window.clearInterval(pollHandle);
+            pollHandle = null;
+          }
         } catch (e) {}
         try {
           aetherHost.detachSession(sessionId);

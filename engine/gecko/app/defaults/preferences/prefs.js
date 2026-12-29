@@ -163,3 +163,13 @@ pref("extensions.update.enabled", false);
 pref("extensions.update.autoUpdateDefault", false);
 pref("extensions.getAddons.cache.enabled", false);
 pref("extensions.blocklist.enabled", false);
+
+// Default website permissions (0 = Ask, 1 = Allow, 2 = Block)
+pref("permissions.default.camera", 0);
+pref("permissions.default.microphone", 0);
+pref("permissions.default.geo", 0);
+pref("permissions.default.desktop-notification", 0);
+pref("permissions.default.xr", 0);
+pref("media.autoplay.default", 0);
+pref("dom.webmidi.enabled", true);
+pref("dom.storage.persist", true);

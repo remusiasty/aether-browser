@@ -25,6 +25,7 @@ pub struct ActiveExtensionPopup {
     pub url: String,
     pub width: u32,
     pub height: u32,
+    pub just_opened: bool,
 }
 
 /// Active native right-click context menu over the Gecko web viewport.
@@ -56,6 +57,7 @@ pub struct DevToolsPaneState {
     pub open: bool,
     pub target_session_id: String,
     pub devtools_session_id: String,
+    pub tool_id: String,
     pub dock_right: bool,
     pub split_ratio: f32,
 }
@@ -96,6 +98,9 @@ pub struct AppState {
     pub settings_anchor: Option<crate::core::events::SettingsAnchor>,
     pub settings_anchor_seq: u64,
     pub updater: UpdaterUiState,
+    pub boot_hardware_acceleration: bool,
+    pub hw_webrender_active: bool,
+    pub gpu_adapter_label: String,
 }
 
 impl AppState {

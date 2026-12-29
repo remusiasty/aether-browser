@@ -404,6 +404,11 @@ pub enum EngineEvent {
         origin: String,
         permission: String,
     },
+    SiteNotification {
+        origin: String,
+        title: String,
+        body: String,
+    },
     CursorChanged {
         session_id: SessionId,
         cursor: String,

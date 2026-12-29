@@ -574,7 +574,7 @@ pub fn render_internal_settings_page(
 
                     if (active_cat == CAT_ABOUT || active_cat == CAT_ALL)
                         && (!searching
-                            || "about version 0.1.1c-dev 0.1.1b-dev 0.1.1a-dev 0.1.1-fix 0.1.1 0.1.0 remusiasty github masterkpg rust-glass update release branch channel dev beta stable main changelog"
+                            || "about version 0.1.1d-dev 0.1.1c-dev 0.1.1b-dev 0.1.1a-dev 0.1.1-fix 0.1.1 0.1.0 remusiasty github masterkpg rust-glass update release branch channel dev beta stable main changelog"
                                 .contains(&q)
                             || q.contains("about")
                             || q.contains("ver")
@@ -935,7 +935,9 @@ fn render_appearance_section(
         SettingsRow::new("Low-End / Battery Saver Mode (Disable heavy GPU glass shaders)")
             .icon(Icon::Flash, Color::rgb(0.92, 0.52, 0.18))
             .show(ui, |ui| {
-                glass_changed |= ui.add(Toggle::new(&mut g.low_end_mode)).changed();
+                glass_changed |= ui
+                    .add(Toggle::new(&mut g.low_end_mode).id(Id::new("aether-set-low-end-tgl")))
+                    .changed();
             });
         SettingsRow::new("GPU Optical Shader Quality Tier")
             .icon(Icon::Sliders, Color::rgb(0.28, 0.56, 0.96))
@@ -967,7 +969,12 @@ fn render_appearance_section(
         SettingsRow::new("Reduced transparency (accessibility)")
             .icon(Icon::Eye, Color::rgb(0.32, 0.54, 0.94))
             .show(ui, |ui| {
-                glass_changed |= ui.add(Toggle::new(&mut g.reduced_transparency)).changed();
+                glass_changed |= ui
+                    .add(
+                        Toggle::new(&mut g.reduced_transparency)
+                            .id(Id::new("aether-set-reduced-trans-tgl")),
+                    )
+                    .changed();
             });
 
         if glass_changed {
@@ -991,7 +998,10 @@ fn render_sidebar_section(
             .icon(Icon::Sidebar, Color::rgb(0.26, 0.56, 0.96))
             .show(ui, |ui| {
                 let mut en = state.sidebar.sidebar_enabled;
-                if ui.add(Toggle::new(&mut en)).changed() {
+                if ui
+                    .add(Toggle::new(&mut en).id(Id::new("aether-set-sb-enabled-tgl")))
+                    .changed()
+                {
                     output.commands.push(AppCommand::SetSidebarEnabled(en));
                 }
             });
@@ -1000,7 +1010,10 @@ fn render_sidebar_section(
             .icon(Icon::Sidebar, Color::rgb(0.26, 0.56, 0.96))
             .show(ui, |ui| {
                 let mut docked = state.sidebar.visible;
-                if ui.add(Toggle::new(&mut docked)).changed() {
+                if ui
+                    .add(Toggle::new(&mut docked).id(Id::new("aether-set-sb-locked-tgl")))
+                    .changed()
+                {
                     output.commands.push(AppCommand::ToggleSidebar);
                 }
             });
@@ -1009,7 +1022,10 @@ fn render_sidebar_section(
             .icon(Icon::Window, Color::rgb(0.46, 0.40, 0.92))
             .show(ui, |ui| {
                 let mut show_top = state.sidebar.show_top_bar;
-                if ui.add(Toggle::new(&mut show_top)).changed() {
+                if ui
+                    .add(Toggle::new(&mut show_top).id(Id::new("aether-set-top-bar-tgl")))
+                    .changed()
+                {
                     output.commands.push(AppCommand::SetShowTopBar(show_top));
                 }
             });
@@ -1018,7 +1034,10 @@ fn render_sidebar_section(
             .icon(Icon::Tabs, Color::rgb(0.32, 0.56, 0.96))
             .show(ui, |ui| {
                 let mut show_tabs = state.sidebar.show_top_tabs;
-                if ui.add(Toggle::new(&mut show_tabs)).changed() {
+                if ui
+                    .add(Toggle::new(&mut show_tabs).id(Id::new("aether-set-top-tabs-tgl")))
+                    .changed()
+                {
                     output.commands.push(AppCommand::SetShowTopTabs(show_tabs));
                 }
             });
@@ -1027,7 +1046,10 @@ fn render_sidebar_section(
             .icon(Icon::Tabs, Color::rgb(0.18, 0.66, 0.62))
             .show(ui, |ui| {
                 let mut compact_rows = state.sidebar.compact_tabs;
-                if ui.add(Toggle::new(&mut compact_rows)).changed() {
+                if ui
+                    .add(Toggle::new(&mut compact_rows).id(Id::new("aether-set-sb-compact-tgl")))
+                    .changed()
+                {
                     output
                         .commands
                         .push(AppCommand::SetSidebarCompactTabs(compact_rows));
@@ -1062,7 +1084,9 @@ fn render_sidebar_section(
                         4 => SidebarSection::WebPanels,
                         _ => SidebarSection::Tabs,
                     };
-                    output.commands.push(AppCommand::SelectSidebarSection(sec));
+                    output
+                        .commands
+                        .push(AppCommand::SetDefaultSidebarSection(sec));
                 }
             });
 
@@ -1544,7 +1568,10 @@ fn render_privacy_section(
             .icon(Icon::Shield, Color::rgb(0.88, 0.24, 0.36))
             .show(ui, |ui| {
                 let mut adblock = privacy.adblock_enabled;
-                if ui.add(Toggle::new(&mut adblock)).changed() {
+                if ui
+                    .add(Toggle::new(&mut adblock).id(Id::new("aether-set-adblock-tgl")))
+                    .changed()
+                {
                     output.commands.push(AppCommand::SetAdblockEnabled(adblock));
                 }
             });
@@ -1556,7 +1583,10 @@ fn render_privacy_section(
             .icon(Icon::Shield, Color::rgb(0.26, 0.56, 0.96))
             .show(ui, |ui| {
                 priv_changed |= ui
-                    .add(Toggle::new(&mut next_priv.adblock_spoof_enabled))
+                    .add(
+                        Toggle::new(&mut next_priv.adblock_spoof_enabled)
+                            .id(Id::new("aether-set-spoof-tgl")),
+                    )
                     .changed();
             });
 
@@ -1564,27 +1594,43 @@ fn render_privacy_section(
             .icon(Icon::Lock, Color::rgb(0.22, 0.72, 0.45))
             .show(ui, |ui| {
                 priv_changed |= ui
-                    .add(Toggle::new(&mut next_priv.block_telemetry))
+                    .add(
+                        Toggle::new(&mut next_priv.block_telemetry)
+                            .id(Id::new("aether-set-telemetry-tgl")),
+                    )
                     .changed();
             });
 
         SettingsRow::new("HTTPS-Only mode")
             .icon(Icon::Globe, Color::rgb(0.22, 0.58, 0.96))
             .show(ui, |ui| {
-                priv_changed |= ui.add(Toggle::new(&mut next_priv.https_only)).changed();
+                priv_changed |= ui
+                    .add(
+                        Toggle::new(&mut next_priv.https_only)
+                            .id(Id::new("aether-set-https-only-tgl")),
+                    )
+                    .changed();
             });
 
         SettingsRow::new("Global Privacy Control (GPC) & Do Not Track")
             .icon(Icon::Shield, Color::rgb(0.54, 0.40, 0.92))
             .show(ui, |ui| {
-                priv_changed |= ui.add(Toggle::new(&mut next_priv.do_not_track)).changed();
+                priv_changed |= ui
+                    .add(
+                        Toggle::new(&mut next_priv.do_not_track)
+                            .id(Id::new("aether-set-gpc-dnt-tgl")),
+                    )
+                    .changed();
             });
 
         SettingsRow::new("Open new tabs in Private Browsing by default")
             .icon(Icon::Incognito, Color::rgb(0.42, 0.36, 0.85))
             .show(ui, |ui| {
                 priv_changed |= ui
-                    .add(Toggle::new(&mut next_priv.private_browsing_default))
+                    .add(
+                        Toggle::new(&mut next_priv.private_browsing_default)
+                            .id(Id::new("aether-set-private-default-tgl")),
+                    )
                     .changed();
             });
 
@@ -1769,9 +1815,206 @@ fn render_privacy_section(
             ui.strong("All Site Settings & Stored Permissions");
             ui.spacer();
             ui.caption(&format!("{} saved site rules", state.permissions.len()));
+            if !state.permissions.is_empty()
+                && ui
+                    .add(
+                        Button::new("Clear All")
+                            .id(Id::new("aether-perm-clear-all"))
+                            .small()
+                            .static_press(),
+                    )
+                    .clicked
+            {
+                output.commands.push(AppCommand::ResetAllSitePermissions);
+            }
         });
+
+        ui.caption(
+            "Default Website Permission Policies (apply to sites without an individual rule):",
+        );
+        let def_items: Vec<(&str, &str, Icon, crate::config::PermissionDefaultDecision)> = vec![
+            (
+                "loc",
+                "Location (Geolocation)",
+                Icon::Location,
+                privacy.permission_defaults.location,
+            ),
+            (
+                "cam",
+                "Camera",
+                Icon::Camera,
+                privacy.permission_defaults.camera,
+            ),
+            (
+                "mic",
+                "Microphone",
+                Icon::Mic,
+                privacy.permission_defaults.microphone,
+            ),
+            (
+                "notif",
+                "Notifications",
+                Icon::Bell,
+                privacy.permission_defaults.notifications,
+            ),
+            (
+                "pstore",
+                "Persistent Storage",
+                Icon::Folder,
+                privacy.permission_defaults.persistent_storage,
+            ),
+            (
+                "midi",
+                "MIDI Devices",
+                Icon::Flash,
+                privacy.permission_defaults.midi,
+            ),
+            (
+                "plock",
+                "Pointer Lock",
+                Icon::Flash,
+                privacy.permission_defaults.pointer_lock,
+            ),
+            (
+                "xr",
+                "VR / XR Sensors",
+                Icon::Globe,
+                privacy.permission_defaults.xr,
+            ),
+            (
+                "auto",
+                "Autoplay Audio/Video",
+                Icon::Play,
+                privacy.permission_defaults.autoplay,
+            ),
+            (
+                "popup",
+                "Pop-ups & Redirects",
+                Icon::Window,
+                privacy.permission_defaults.popups,
+            ),
+        ];
+        for (key, title, icon, current) in def_items {
+            SettingsRow::new(title)
+                .icon(icon, Color::rgb(0.28, 0.56, 0.96))
+                .show(ui, |ui| {
+                    let mut idx = match current {
+                        crate::config::PermissionDefaultDecision::Ask => 0,
+                        crate::config::PermissionDefaultDecision::Allow => 1,
+                        crate::config::PermissionDefaultDecision::Block => 2,
+                    };
+                    if ui
+                        .add(
+                            Segmented::new(&mut idx, &["Ask", "Allow", "Block"])
+                                .id(Id::new(("aether-def-perm", key)))
+                                .width(220.0),
+                        )
+                        .changed()
+                    {
+                        let next_dec = match idx {
+                            1 => crate::config::PermissionDefaultDecision::Allow,
+                            2 => crate::config::PermissionDefaultDecision::Block,
+                            _ => crate::config::PermissionDefaultDecision::Ask,
+                        };
+                        let mut next = privacy.clone();
+                        match key {
+                            "loc" => next.permission_defaults.location = next_dec,
+                            "cam" => next.permission_defaults.camera = next_dec,
+                            "mic" => next.permission_defaults.microphone = next_dec,
+                            "notif" => next.permission_defaults.notifications = next_dec,
+                            "pstore" => next.permission_defaults.persistent_storage = next_dec,
+                            "midi" => next.permission_defaults.midi = next_dec,
+                            "plock" => next.permission_defaults.pointer_lock = next_dec,
+                            "xr" => next.permission_defaults.xr = next_dec,
+                            "auto" => next.permission_defaults.autoplay = next_dec,
+                            "popup" => next.permission_defaults.popups = next_dec,
+                            _ => {}
+                        }
+                        output
+                            .commands
+                            .push(AppCommand::UpdatePrivacySettings(next));
+                    }
+                });
+        }
+
+        ui.separator();
+        ui.caption("Add or Update Per-Site Permission Rule:");
+        let origin_mem = Id::new("aether-site-perm-add-origin");
+        let perm_idx_mem = Id::new("aether-site-perm-add-perm-idx");
+        let dec_idx_mem = Id::new("aether-site-perm-add-dec-idx");
+        let mut add_origin: String = ui.ctx.get(origin_mem);
+        let mut add_perm_idx: usize = ui.ctx.get(perm_idx_mem);
+        let mut add_dec_idx: usize = ui.ctx.get(dec_idx_mem);
+        let all_p = crate::ui::site_popup::ALL_SITE_PERMISSIONS;
+        let (p_key, p_title, _) = all_p[add_perm_idx % all_p.len()];
+        let decs = [
+            ("Allow", PermissionDecision::Allow),
+            ("Block", PermissionDecision::Deny),
+            ("Ask", PermissionDecision::Prompt),
+        ];
+        let (d_lbl, d_val) = decs[add_dec_idx % decs.len()];
+        ui.horizontal(|ui| {
+            ui.spacing = 6.0;
+            let field_w = (ui.available_width() - 300.0).max(150.0);
+            ui.add(
+                TextEdit::new(&mut add_origin)
+                    .hint("https://example.com")
+                    .width(field_w),
+            );
+            if ui
+                .add(
+                    Button::new(p_title)
+                        .id(Id::new("aether-site-perm-type-btn"))
+                        .small()
+                        .static_press(),
+                )
+                .clicked
+            {
+                add_perm_idx = (add_perm_idx + 1) % all_p.len();
+            }
+            if ui
+                .add(
+                    Button::new(d_lbl)
+                        .id(Id::new("aether-site-perm-dec-btn"))
+                        .small()
+                        .static_press(),
+                )
+                .clicked
+            {
+                add_dec_idx = (add_dec_idx + 1) % decs.len();
+            }
+            if ui
+                .add(
+                    Button::new("Save Rule")
+                        .id(Id::new("aether-site-perm-save-btn"))
+                        .small()
+                        .prominent()
+                        .static_press(),
+                )
+                .clicked
+            {
+                let trimmed = add_origin.trim();
+                if !trimmed.is_empty() {
+                    let normalized = if trimmed.contains("://") {
+                        trimmed.to_owned()
+                    } else {
+                        format!("https://{trimmed}")
+                    };
+                    output.commands.push(AppCommand::SetSitePermission {
+                        origin: normalized,
+                        permission: p_key.to_owned(),
+                        decision: d_val,
+                    });
+                    add_origin.clear();
+                }
+            }
+        });
+        ui.ctx.set(origin_mem, add_origin);
+        ui.ctx.set(perm_idx_mem, add_perm_idx);
+        ui.ctx.set(dec_idx_mem, add_dec_idx);
+
         if state.permissions.is_empty() {
-            ui.caption("No per-site Camera, Microphone, Location, or Notification overrides stored yet. Use the Settings button on any URL bar to configure an origin.");
+            ui.caption("No per-site permission overrides stored yet. Sites prompting for Location, Camera, Microphone, Notifications, Persistent Storage, MIDI, Pointer Lock, or Storage Access appear here automatically when remembered.");
         } else {
             for perm in &state.permissions {
                 let dec_label = match perm.decision {
@@ -1779,12 +2022,25 @@ fn render_privacy_section(
                     PermissionDecision::Deny => "Block",
                     PermissionDecision::Prompt => "Ask",
                 };
+                let (perm_title, perm_icon) =
+                    crate::ui::site_popup::permission_display(&perm.permission);
                 ui.horizontal(|ui| {
-                    ui.label(&format!("{} — {}", perm.origin, perm.permission));
+                    let ir = ui.allocate(Vec2::splat(16.0));
+                    let sec = ui.surface.secondary_color();
+                    ui.painter().icon(ir.center(), 13.5, perm_icon, sec);
+                    ui.label(&format!(
+                        "{} — {} ({})",
+                        perm.origin, perm_title, perm.permission
+                    ));
                     ui.spacer();
                     if ui
                         .add(
                             Button::new(dec_label)
+                                .id(Id::new((
+                                    "aether-perm-cycle",
+                                    perm.origin.as_str(),
+                                    perm.permission.as_str(),
+                                )))
                                 .small()
                                 .selected(perm.decision == PermissionDecision::Allow)
                                 .static_press(),
@@ -1938,7 +2194,10 @@ fn render_search_downloads_section(
             .icon(Icon::Flash, Color::rgb(0.28, 0.56, 0.96))
             .show(ui, |ui| {
                 let mut hw = browser.hardware_acceleration;
-                if ui.add(Toggle::new(&mut hw)).changed() {
+                if ui
+                    .add(Toggle::new(&mut hw).id(Id::new("aether-set-hw-accel-tgl")))
+                    .changed()
+                {
                     let mut next = browser.clone();
                     next.hardware_acceleration = hw;
                     output
@@ -1947,11 +2206,54 @@ fn render_search_downloads_section(
                 }
             });
 
+        {
+            let backend_lbl = if state.hw_webrender_active {
+                "GPU WebRender + DXGI Active"
+            } else {
+                "Software WebRender Active"
+            };
+            let gpu_info = if state.gpu_adapter_label.is_empty() {
+                backend_lbl.to_owned()
+            } else {
+                format!("{backend_lbl} ({})", state.gpu_adapter_label)
+            };
+            let needs_relaunch = browser.hardware_acceleration != state.boot_hardware_acceleration;
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                if needs_relaunch {
+                    ui.styled_text(
+                        &format!("{gpu_info} • Relaunch required to apply change"),
+                        rust_glass::text::TextStyle::new(11.5).weight(Weight::Semibold),
+                        Color::rgb(0.96, 0.62, 0.16),
+                    );
+                } else {
+                    ui.caption(&gpu_info);
+                }
+                ui.spacer();
+                if needs_relaunch
+                    && ui
+                        .add(
+                            Button::new("Relaunch Browser to Apply")
+                                .icon(Icon::RotateCcw)
+                                .small()
+                                .selected(true)
+                                .static_press(),
+                        )
+                        .clicked
+                {
+                    output.commands.push(AppCommand::RelaunchBrowser);
+                }
+            });
+        }
+
         SettingsRow::new("Developer Mode (DevTools, Inspect Element, F12 / Ctrl+Shift+I / Ctrl+U)")
             .icon(Icon::Sliders, Color::rgb(0.56, 0.42, 0.94))
             .show(ui, |ui| {
                 let mut dev = browser.developer_mode;
-                if ui.add(Toggle::new(&mut dev)).changed() {
+                if ui
+                    .add(Toggle::new(&mut dev).id(Id::new("aether-set-dev-mode-tgl")))
+                    .changed()
+                {
                     output.commands.push(AppCommand::SetDeveloperMode(dev));
                 }
             });
@@ -2008,7 +2310,10 @@ fn render_search_downloads_section(
             .icon(Icon::Download, Color::rgb(0.20, 0.68, 0.48))
             .show(ui, |ui| {
                 let mut ask = downloads.behavior == DownloadBehavior::AlwaysAsk;
-                if ui.add(Toggle::new(&mut ask)).changed() {
+                if ui
+                    .add(Toggle::new(&mut ask).id(Id::new("aether-set-dl-ask-tgl")))
+                    .changed()
+                {
                     let mut next = downloads.clone();
                     next.behavior = if ask {
                         DownloadBehavior::AlwaysAsk
@@ -2950,7 +3255,10 @@ fn render_about_section(
             .icon(Icon::Download, accent)
             .show(ui, |ui| {
                 let mut auto = state.config.updater.auto_check_on_startup;
-                if ui.add(Toggle::new(&mut auto)).changed() {
+                if ui
+                    .add(Toggle::new(&mut auto).id(Id::new("aether-set-auto-upd-tgl")))
+                    .changed()
+                {
                     output.commands.push(AppCommand::SetAutoCheckUpdates(auto));
                 }
             });
@@ -3353,4 +3661,359 @@ fn render_about_section(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_glass::context::{Context, Id};
+    use rust_glass::geometry::{Rect, vec2};
+    use rust_glass::input::Event;
+
+    fn run_settings_frame(
+        ctx: &mut Context,
+        state: &AppState,
+        t: f64,
+        events: &[Event],
+    ) -> SettingsPageOutput {
+        let mut f1 = String::new();
+        let mut f2 = String::new();
+        let mut f3 = String::new();
+        let mut f4 = String::new();
+        let mut f5 = String::new();
+        let mut f6 = String::new();
+        let mut f7 = String::new();
+        let mut f8 = String::new();
+        let mut f9 = String::new();
+        let mut f10 = String::new();
+        let mut rec = None;
+        let rect = Rect::from_min_size(Vec2::ZERO, vec2(1280.0, 900.0));
+        ctx.begin_frame(vec2(1280.0, 900.0), 1.0, t, events);
+        let out = render_internal_settings_page(
+            ctx,
+            SettingsPageProps {
+                rect,
+                page: InternalPage::Settings,
+                state,
+                adblock_rule_count: 10,
+                glass_active: false,
+            },
+            SettingsInputs {
+                filter_query: &mut f1,
+                adblock_rule_input: &mut f2,
+                homepage_input: &mut f3,
+                gecko_pref_filter_input: &mut f4,
+                container_name_input: &mut f5,
+                container_rule_pattern_input: &mut f6,
+                new_profile_input: &mut f7,
+                alias_prefix_input: &mut f8,
+                alias_name_input: &mut f9,
+                alias_url_input: &mut f10,
+                recording_shortcut: &mut rec,
+            },
+        );
+        ctx.end_frame();
+        out
+    }
+
+    fn find_control_rect(ctx: &Context, needle: &str, seg_label: Option<&str>) -> Option<Rect> {
+        ctx.access_nodes()
+            .iter()
+            .find(|n| {
+                if let Some(seg) = seg_label {
+                    n.label == seg
+                } else {
+                    !matches!(n.role, rust_glass::accessibility::Role::Label)
+                        && n.label.contains(needle)
+                }
+            })
+            .map(|n| n.rect)
+    }
+
+    #[test]
+    fn settings_controls_emit_commands_and_keep_ids_across_categories() -> anyhow::Result<()> {
+        let db = crate::storage::Database::open_in_memory()?;
+        let prof = crate::browser::BrowserProfile::from_root(
+            "default",
+            &std::env::temp_dir().join("aether-settings-test"),
+        );
+        let mut state = crate::core::lifecycle::bootstrap_state(&db, prof)?;
+        let mut ctx = Context::new();
+        ctx.set_accessibility(true);
+        ctx.set(Id::new("aether-settings-category"), CAT_PRIVACY);
+        let mut t = 0.1;
+        for _ in 0..3 {
+            let _ = run_settings_frame(&mut ctx, &state, t, &[]);
+            t += 0.016;
+        }
+
+        let click = |ctx: &mut Context, st: &AppState, t: &mut f64, pos: Vec2, jitter: Vec2| {
+            let _ =
+                run_settings_frame(ctx, st, *t, &[Event::PointerMoved(pos), Event::PointerDown]);
+            *t += 0.016;
+            if jitter != Vec2::ZERO {
+                let _ = run_settings_frame(ctx, st, *t, &[Event::PointerMoved(pos + jitter)]);
+                *t += 0.016;
+            }
+            let out = run_settings_frame(ctx, st, *t, &[Event::PointerUp]);
+            *t += 0.016;
+            out
+        };
+
+        // 1. Clean click GPC toggle
+        let Some(gpc_r) = find_control_rect(&ctx, "Global Privacy Control", None) else {
+            anyhow::bail!("missing gpc rect");
+        };
+        let out_gpc_clean = click(&mut ctx, &state, &mut t, gpc_r.center(), Vec2::ZERO);
+        // 2. Click GPC with 7px horizontal drift (normal real-world click!)
+        let out_gpc_drift = click(&mut ctx, &state, &mut t, gpc_r.center(), vec2(7.0, 0.0));
+
+        // 3. Click Cookie policy "Allow All" with 7px drift
+        let Some(allow_r) = find_control_rect(&ctx, "", Some("Allow All")) else {
+            anyhow::bail!("missing Allow All rect");
+        };
+        let out_cookie_clean = click(&mut ctx, &state, &mut t, allow_r.center(), Vec2::ZERO);
+        let out_cookie_drift = click(&mut ctx, &state, &mut t, allow_r.center(), vec2(7.0, 0.0));
+
+        // 4. Switch to CAT_SEARCH_DOWNLOADS and check Startup / NewTab / HwAccel / DevMode
+        ctx.set(Id::new("aether-settings-category"), CAT_SEARCH_DOWNLOADS);
+        for _ in 0..3 {
+            let _ = run_settings_frame(&mut ctx, &state, t, &[]);
+            t += 0.016;
+        }
+        let Some(hw_r) = find_control_rect(&ctx, "Hardware Acceleration", None) else {
+            anyhow::bail!("missing hw rect");
+        };
+        let Some(dev_r) = find_control_rect(&ctx, "Developer Mode", None) else {
+            anyhow::bail!("missing dev rect");
+        };
+        let Some(blank_r) = find_control_rect(&ctx, "", Some("Blank Page")) else {
+            anyhow::bail!("missing Blank Page rect");
+        };
+        let Some(start_r) = find_control_rect(&ctx, "", Some("Aether Start")) else {
+            anyhow::bail!("missing Aether Start rect");
+        };
+        let out_hw_clean = click(&mut ctx, &state, &mut t, hw_r.center(), Vec2::ZERO);
+        let out_hw_drift = click(&mut ctx, &state, &mut t, hw_r.center(), vec2(7.0, 0.0));
+        let out_dev_clean = click(&mut ctx, &state, &mut t, dev_r.center(), Vec2::ZERO);
+        let out_dev_drift = click(&mut ctx, &state, &mut t, dev_r.center(), vec2(7.0, 0.0));
+        let Some(startup_open_r) = find_control_rect(&ctx, "", Some("New Tab Destination")) else {
+            anyhow::bail!("missing Startup Home rect");
+        };
+        let out_startup_drift = click(
+            &mut ctx,
+            &state,
+            &mut t,
+            startup_open_r.center(),
+            vec2(7.0, 0.0),
+        );
+        let out_blank_clean = click(&mut ctx, &state, &mut t, blank_r.center(), Vec2::ZERO);
+        if let Some(AppCommand::UpdateBrowserSettings(next)) =
+            out_blank_clean.commands.first().cloned()
+        {
+            state.config.browser = next;
+        }
+        let out_blank_drift = click(&mut ctx, &state, &mut t, start_r.center(), vec2(7.0, 0.0));
+        assert_eq!(out_gpc_clean.commands.len(), 1);
+        assert_eq!(
+            out_gpc_drift.commands.len(),
+            1,
+            "GPC must toggle even with 7px mouse drift"
+        );
+        assert_eq!(out_cookie_clean.commands.len(), 1);
+        assert_eq!(
+            out_cookie_drift.commands.len(),
+            1,
+            "Cookie policy must save with 7px drift"
+        );
+        assert_eq!(out_hw_clean.commands.len(), 1);
+        assert_eq!(
+            out_hw_drift.commands.len(),
+            1,
+            "HW accel must toggle even with 7px drift"
+        );
+        assert_eq!(out_dev_clean.commands.len(), 1);
+        assert_eq!(
+            out_dev_drift.commands.len(),
+            1,
+            "Developer mode must toggle with 7px drift"
+        );
+        assert_eq!(
+            out_startup_drift.commands.len(),
+            1,
+            "Startup behavior must save with 7px drift"
+        );
+        assert_eq!(out_blank_clean.commands.len(), 1);
+        assert_eq!(
+            out_blank_drift.commands.len(),
+            1,
+            "New Tab destination must save Aether Start with 7px drift"
+        );
+
+        // Verify CAT_APPEARANCE Low-End Mode & CAT_SIDEBAR Default Sidebar Section persistence
+        ctx.set(Id::new("aether-settings-category"), CAT_APPEARANCE);
+        for _ in 0..3 {
+            let _ = run_settings_frame(&mut ctx, &state, t, &[]);
+            t += 0.016;
+        }
+        let Some(low_end_r) = find_control_rect(&ctx, "Low-End / Battery Saver Mode", None) else {
+            anyhow::bail!("missing Low-End Mode rect");
+        };
+        let out_low_end_drift = click(&mut ctx, &state, &mut t, low_end_r.center(), vec2(7.0, 0.0));
+        assert_eq!(
+            out_low_end_drift.commands.len(),
+            1,
+            "Low-End toggle must emit UpdateGlassSettings with 7px drift"
+        );
+
+        ctx.set(Id::new("aether-settings-category"), CAT_SIDEBAR);
+        for _ in 0..3 {
+            let _ = run_settings_frame(&mut ctx, &state, t, &[]);
+            t += 0.016;
+        }
+        let Some(hist_r) = find_control_rect(&ctx, "", Some("History")) else {
+            anyhow::bail!("missing History seg rect");
+        };
+        let out_def_sb = click(&mut ctx, &state, &mut t, hist_r.center(), vec2(7.0, 0.0));
+        assert!(
+            matches!(
+                out_def_sb.commands.first(),
+                Some(AppCommand::SetDefaultSidebarSection(
+                    SidebarSection::History
+                ))
+            ),
+            "Default sidebar section must emit SetDefaultSidebarSection(History)"
+        );
+        // Verify SidebarState keeps default_section independent of active_section
+        state.sidebar.default_section = SidebarSection::History;
+        state.sidebar.select_section(SidebarSection::Downloads);
+        assert_eq!(
+            state.sidebar.to_config().default_section,
+            SidebarSection::History,
+            "Switching active sidebar section must never overwrite configured default_section"
+        );
+
+        // 5. Verify Sidebar Bottom Nav: Segmented + popup::tooltip on hover (tabs..panels) selects exact target even with 7px drift!
+        let mut s_ctx = Context::new();
+        let mut sel = 3usize; // start on Downloads
+        let step_seg = |c: &mut Context, t: f64, evs: &[Event], s: &mut usize, add_tips: bool| {
+            let mut cells: Vec<Rect> = Vec::new();
+            c.begin_frame(vec2(300.0, 200.0), 1.0, t, evs);
+            let bar_layer = c.layer(Id::new("bar"), rust_glass::context::Order::Bar);
+            let r_changed = {
+                let mut ui = rust_glass::Ui::new(
+                    c,
+                    bar_layer,
+                    Id::new("bar-ui"),
+                    Rect::from_min_size(vec2(10.0, 140.0), vec2(260.0, 40.0)),
+                );
+                let icons = [
+                    Icon::Tabs,
+                    Icon::Bookmark,
+                    Icon::Clock,
+                    Icon::Download,
+                    Icon::Layers,
+                ];
+                let r = ui.add(
+                    Segmented::new(s, &["", "", "", "", ""])
+                        .id(Id::new("diag-sb-seg"))
+                        .icons(&icons)
+                        .width(250.0)
+                        .out_cells(&mut cells),
+                );
+                if add_tips {
+                    let ptr = ui.ctx.input.pointer;
+                    for (i, cell) in cells.iter().enumerate() {
+                        if i != 3 && ptr.is_some_and(|p| cell.contains(p)) && !ui.ctx.input.down {
+                            rust_glass::widgets::popup::tooltip(
+                                ui.ctx,
+                                Id::new(("diag-tip", i)),
+                                *cell,
+                                "Tabs",
+                            );
+                        }
+                    }
+                }
+                r.changed()
+            };
+            c.end_frame();
+            (r_changed, cells)
+        };
+
+        let mut st = 0.0;
+        let (_, init_cells) = step_seg(&mut s_ctx, st, &[], &mut sel, true);
+        let tabs_center = init_cells[0].center();
+        let dl_center = init_cells[3].center();
+        // Hover Tabs for 1.0s so tooltip appears!
+        for _ in 0..5 {
+            st += 0.25;
+            let _ = step_seg(
+                &mut s_ctx,
+                st,
+                &[Event::PointerMoved(tabs_center)],
+                &mut sel,
+                true,
+            );
+        }
+        // Now click Tabs (clean AND with 7px drift AND same-frame deferred_up)!
+        st += 0.016;
+        let _ = step_seg(&mut s_ctx, st, &[Event::PointerDown], &mut sel, true);
+        st += 0.016;
+        let (ch_hover_clean, _) = step_seg(&mut s_ctx, st, &[Event::PointerUp], &mut sel, true);
+
+        sel = 3;
+        st += 0.2;
+        let _ = step_seg(
+            &mut s_ctx,
+            st,
+            &[Event::PointerMoved(tabs_center)],
+            &mut sel,
+            true,
+        );
+        st += 0.016;
+        let _ = step_seg(
+            &mut s_ctx,
+            st,
+            &[Event::PointerDown, Event::PointerUp],
+            &mut sel,
+            true,
+        );
+        st += 0.016;
+        let (ch_same_frame, _) = step_seg(&mut s_ctx, st, &[], &mut sel, true);
+
+        sel = 3;
+        st += 0.2;
+        let _ = step_seg(
+            &mut s_ctx,
+            st,
+            &[Event::PointerMoved(tabs_center), Event::PointerDown],
+            &mut sel,
+            true,
+        );
+        st += 0.016;
+        let _ = step_seg(
+            &mut s_ctx,
+            st,
+            &[Event::PointerMoved(tabs_center + vec2(7.0, 0.0))],
+            &mut sel,
+            true,
+        );
+        st += 0.016;
+        let (ch_tabs_drift, _) = step_seg(&mut s_ctx, st, &[Event::PointerUp], &mut sel, true);
+
+        assert!(
+            ch_hover_clean,
+            "Hovered segment must click cleanly even with active tooltip"
+        );
+        assert!(
+            ch_same_frame,
+            "Same-frame click (deferred_up) must switch segment"
+        );
+        assert!(ch_tabs_drift, "7px pointer drift click must switch segment");
+        assert_eq!(
+            sel, 0,
+            "Clicking Tabs with 7px drift must select Tabs (0), got {sel} (dl_center={dl_center:?})"
+        );
+        Ok(())
+    }
 }

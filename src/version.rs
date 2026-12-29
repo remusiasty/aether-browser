@@ -56,6 +56,17 @@ pub struct ChangelogEntry {
 /// Complete ordered release history (newest first).
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "0.1.1d-dev",
+        date: "2026-12-29",
+        title: "Dev Build: Persistent Controls, Optical Glass Layering, 10-Tool DevTools & Permissions",
+        notes: &[
+            "Fixed Settings controls resetting across categories (Low-End Mode, Default Sidebar Section, GPC/DNT, Private New Tabs, Cookie Policy, Startup, Hardware Acceleration with GPU switch & Relaunch, Developer Mode)",
+            "Fixed sidebar bottom switcher click hit-testing across all 5 categories, eliminated overlapping Liquid Glass oversaturation, and removed wallpaper border tinting on Blurred Wallpaper themes",
+            "Added smooth top-bar tab drag & group-creation animations, equal bar spacing, interactive 10-tool Liquid Glass Developer Bar with icons, and DOM observer DevTools performance tuning",
+            "Fixed Extension popup opening & right-aligned toggle, New Blank Tab routing to Aether Start, 13-permission Site Privacy & floating permission/notification prompts, and waking suspended Pinned Tabs on tab-switch return",
+        ],
+    },
+    ChangelogEntry {
         version: "0.1.1c-dev",
         date: "2026-12-29",
         title: "Dev Build: Liquid Glass Physics, DevTools Editing & WebExtensions Bridge",
@@ -225,23 +236,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_v0_1_1c_dev_changelog_ordering_and_increments() {
-        assert_eq!(APP_VERSION, "0.1.1c-dev");
-        assert_eq!(CHANGELOG.len(), 7);
-        assert_eq!(CHANGELOG[0].version, "0.1.1c-dev");
-        assert_eq!(CHANGELOG[1].version, "0.1.1b-dev");
-        assert_eq!(CHANGELOG[2].version, "0.1.1a-dev");
-        assert_eq!(CHANGELOG[3].version, "0.1.1-fix");
-        assert_eq!(CHANGELOG[4].version, "0.1.1");
-        assert_eq!(CHANGELOG[5].version, "0.1.0-fix");
-        assert_eq!(CHANGELOG[6].version, "0.1.0");
-        assert_eq!(CHANGELOG[6].notes, &["Initial release"]);
+    fn exposes_v0_1_1d_dev_changelog_ordering_and_increments() {
+        assert_eq!(APP_VERSION, "0.1.1d-dev");
+        assert_eq!(CHANGELOG.len(), 8);
+        assert_eq!(CHANGELOG[0].version, "0.1.1d-dev");
+        assert_eq!(CHANGELOG[1].version, "0.1.1c-dev");
+        assert_eq!(CHANGELOG[2].version, "0.1.1b-dev");
+        assert_eq!(CHANGELOG[3].version, "0.1.1a-dev");
+        assert_eq!(CHANGELOG[4].version, "0.1.1-fix");
+        assert_eq!(CHANGELOG[5].version, "0.1.1");
+        assert_eq!(CHANGELOG[6].version, "0.1.0-fix");
+        assert_eq!(CHANGELOG[7].version, "0.1.0");
+        assert_eq!(CHANGELOG[7].notes, &["Initial release"]);
         let (recent, older) = split_changelog(CHANGELOG);
         assert_eq!(recent.len(), 2);
-        assert_eq!(recent[0].version, "0.1.1c-dev");
-        assert_eq!(older.len(), 5);
-        assert_eq!(older[0].version, "0.1.1a-dev");
-        assert_eq!(older[4].version, "0.1.0");
+        assert_eq!(recent[0].version, "0.1.1d-dev");
+        assert_eq!(recent[1].version, "0.1.1c-dev");
+        assert_eq!(older.len(), 6);
+        assert_eq!(older[0].version, "0.1.1b-dev");
+        assert_eq!(older[5].version, "0.1.0");
 
         assert_eq!(next_patch_version("0.1.0").as_deref(), Some("0.1.1"));
         assert_eq!(next_patch_version("0.1.1-fix").as_deref(), Some("0.1.2"));
@@ -260,13 +273,18 @@ mod tests {
             Some("0.1.1d-dev")
         );
         assert_eq!(
+            next_dev_version("0.1.1d-dev").as_deref(),
+            Some("0.1.1e-dev")
+        );
+        assert_eq!(
             next_dev_version("0.1.1z-dev").as_deref(),
             Some("0.1.2a-dev")
         );
         assert!(is_newer_version("0.1.1a-dev", "0.1.1-fix"));
         assert!(is_newer_version("0.1.1b-dev", "0.1.1a-dev"));
         assert!(is_newer_version("0.1.1c-dev", "0.1.1b-dev"));
-        assert!(is_newer_version("0.1.2", "0.1.1c-dev"));
+        assert!(is_newer_version("0.1.1d-dev", "0.1.1c-dev"));
+        assert!(is_newer_version("0.1.2", "0.1.1d-dev"));
         assert!(is_newer_version("0.1.1-fix", "0.1.1"));
         assert!(is_newer_version("0.1.1", "0.1.0-fix"));
         assert!(is_newer_version("0.1.0-fix", "0.1.0"));

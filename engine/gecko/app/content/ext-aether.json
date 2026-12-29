@@ -53,6 +53,7 @@
     "url": "chrome://aetherhost/content/ext-aether-menus.js",
     "schema": "chrome://aetherhost/content/schemas/menus.json",
     "scopes": ["addon_parent"],
+    "events": ["startup"],
     "permissions": ["menus", "contextMenus"],
     "paths": [["contextMenus"], ["menus"], ["menusInternal"]]
   },
@@ -88,6 +89,7 @@
     "url": "chrome://aetherhost/content/ext-aether-tabs.js",
     "schema": "chrome://aetherhost/content/schemas/tabs.json",
     "scopes": ["addon_parent"],
+    "events": ["update", "disable"],
     "paths": [["tabs"]]
   },
   "windows": {

@@ -210,6 +210,9 @@ pub fn bootstrap_state_with_registry(
     let top_visited = db.list_top_visited_history_for_container(initial_container_id, 8)?;
 
     let onboarding_open = !config.onboarding_completed;
+    let boot_hardware_acceleration = config.browser.hardware_acceleration;
+    let hw_webrender_active =
+        cfg!(target_os = "windows") && boot_hardware_acceleration && !config.glass.low_end_mode;
 
     Ok(AppState {
         profile,
@@ -246,6 +249,9 @@ pub fn bootstrap_state_with_registry(
         settings_anchor: None,
         settings_anchor_seq: 0,
         updater: UpdaterUiState::default(),
+        boot_hardware_acceleration,
+        hw_webrender_active,
+        gpu_adapter_label: String::new(),
     })
 }
 

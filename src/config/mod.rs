@@ -390,6 +390,49 @@ pub enum CookiePolicy {
     BlockAll,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDefaultDecision {
+    #[default]
+    Ask,
+    Allow,
+    Block,
+}
+
+impl PermissionDefaultDecision {
+    pub fn as_pref_int(self) -> i32 {
+        match self {
+            Self::Ask => 0,
+            Self::Allow => 1,
+            Self::Block => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PermissionDefaults {
+    #[serde(default)]
+    pub location: PermissionDefaultDecision,
+    #[serde(default)]
+    pub camera: PermissionDefaultDecision,
+    #[serde(default)]
+    pub microphone: PermissionDefaultDecision,
+    #[serde(default)]
+    pub notifications: PermissionDefaultDecision,
+    #[serde(default)]
+    pub persistent_storage: PermissionDefaultDecision,
+    #[serde(default)]
+    pub midi: PermissionDefaultDecision,
+    #[serde(default)]
+    pub pointer_lock: PermissionDefaultDecision,
+    #[serde(default)]
+    pub xr: PermissionDefaultDecision,
+    #[serde(default)]
+    pub autoplay: PermissionDefaultDecision,
+    #[serde(default)]
+    pub popups: PermissionDefaultDecision,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivacySettings {
     pub cookie_policy: CookiePolicy,
@@ -406,6 +449,8 @@ pub struct PrivacySettings {
     pub custom_adblock_rules: Vec<String>,
     #[serde(default)]
     pub adblock_site_exceptions: Vec<String>,
+    #[serde(default)]
+    pub permission_defaults: PermissionDefaults,
 }
 
 fn default_true() -> bool {
@@ -424,6 +469,7 @@ impl Default for PrivacySettings {
             block_telemetry: true,
             custom_adblock_rules: Vec::new(),
             adblock_site_exceptions: Vec::new(),
+            permission_defaults: PermissionDefaults::default(),
         }
     }
 }
@@ -1398,6 +1444,18 @@ impl AppConfig {
             self.browser.developer_mode,
         );
         prefs.insert(
+            "dom.disable_open_during_load".to_owned(),
+            self.privacy.permission_defaults.popups == PermissionDefaultDecision::Block,
+        );
+        prefs.insert(
+            "dom.webmidi.enabled".to_owned(),
+            self.privacy.permission_defaults.midi != PermissionDefaultDecision::Block,
+        );
+        prefs.insert(
+            "full-screen-api.pointer-lock.enabled".to_owned(),
+            self.privacy.permission_defaults.pointer_lock != PermissionDefaultDecision::Block,
+        );
+        prefs.insert(
             "devtools.debugger.remote-enabled".to_owned(),
             self.browser.developer_mode,
         );
@@ -1437,6 +1495,8 @@ impl AppConfig {
         let hw = self.browser.hardware_acceleration && !self.glass.low_end_mode;
         prefs.insert("layers.acceleration.disabled".to_owned(), !hw);
         prefs.insert("gfx.webrender.all".to_owned(), hw);
+        prefs.insert("gfx.webrender.software".to_owned(), !hw);
+        prefs.insert("layers.gpu-process.enabled".to_owned(), hw);
         prefs.insert("media.hardware-video-decoding.enabled".to_owned(), hw);
         prefs
     }
@@ -1467,6 +1527,49 @@ impl AppConfig {
         prefs.insert(
             "layout.frame_rate".to_owned(),
             if self.glass.low_end_mode { 60 } else { -1 },
+        );
+        prefs.insert(
+            "permissions.default.geo".to_owned(),
+            self.privacy.permission_defaults.location.as_pref_int(),
+        );
+        prefs.insert(
+            "permissions.default.camera".to_owned(),
+            self.privacy.permission_defaults.camera.as_pref_int(),
+        );
+        prefs.insert(
+            "permissions.default.microphone".to_owned(),
+            self.privacy.permission_defaults.microphone.as_pref_int(),
+        );
+        prefs.insert(
+            "permissions.default.desktop-notification".to_owned(),
+            self.privacy.permission_defaults.notifications.as_pref_int(),
+        );
+        prefs.insert(
+            "permissions.default.xr".to_owned(),
+            self.privacy.permission_defaults.xr.as_pref_int(),
+        );
+        prefs.insert(
+            "aether.perm.default.persistent-storage".to_owned(),
+            self.privacy
+                .permission_defaults
+                .persistent_storage
+                .as_pref_int(),
+        );
+        prefs.insert(
+            "aether.perm.default.midi".to_owned(),
+            self.privacy.permission_defaults.midi.as_pref_int(),
+        );
+        prefs.insert(
+            "aether.perm.default.pointerLock".to_owned(),
+            self.privacy.permission_defaults.pointer_lock.as_pref_int(),
+        );
+        prefs.insert(
+            "media.autoplay.default".to_owned(),
+            match self.privacy.permission_defaults.autoplay {
+                PermissionDefaultDecision::Allow => 0,
+                PermissionDefaultDecision::Ask => 1,
+                PermissionDefaultDecision::Block => 5,
+            },
         );
         prefs
     }

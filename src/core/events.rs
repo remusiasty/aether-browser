@@ -167,6 +167,7 @@ pub enum AppCommand {
     SetShowTopTabs(bool),
     SetSidebarCompactTabs(bool),
     SelectSidebarSection(SidebarSection),
+    SetDefaultSidebarSection(SidebarSection),
     AddWebPanel {
         name: String,
         url: String,
@@ -218,6 +219,7 @@ pub enum AppCommand {
         permission: String,
         decision: crate::storage::models::PermissionDecision,
     },
+    ResetAllSitePermissions,
     ClearSiteDataActive {
         origin: String,
     },
@@ -239,6 +241,7 @@ pub enum AppCommand {
     SetAppearanceMode(AppearanceMode),
     UpdateGlassSettings(GlassSettings),
     UpdateBrowserSettings(BrowserSettings),
+    RelaunchBrowser,
     UpdatePrivacySettings(PrivacySettings),
     SetAdblockEnabled(bool),
     SetAdblockSpoofEnabled(bool),

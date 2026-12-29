@@ -20,15 +20,22 @@ export class AetherWebRTCChild extends JSProcessActorChild {
         }
         const wantCam = !!constraints.video;
         const wantMic = !!constraints.audio;
-        const perm =
-          wantCam && wantMic
+        const vSrc = String(constraints.video?.mediaSource || "");
+        const hasScreenDev = devices.some((d) =>
+          ["screen", "window", "application", "browser"].includes(String(d.mediaSource || ""))
+        );
+        const wantScreen =
+          hasScreenDev || ["screen", "window", "application", "browser"].includes(vSrc);
+        const perm = wantScreen
+          ? "screen"
+          : wantCam && wantMic
             ? "camera-mic"
             : wantCam
               ? "camera"
               : wantMic
                 ? "microphone"
                 : "media";
-        pendingGUM.set(callID, { devices, wantCam, wantMic });
+        pendingGUM.set(callID, { devices, wantCam, wantMic, wantScreen });
         this.sendAsyncMessage("Aether:GUMRequest", {
           request_id: `gum:${callID}`,
           origin,
@@ -54,12 +61,21 @@ export class AetherWebRTCChild extends JSProcessActorChild {
       const allowed = Cc["@mozilla.org/array;1"].createInstance(Ci.nsIMutableArray);
       let pickedMic = false;
       let pickedCam = false;
+      let pickedScreen = false;
       for (const dev of pending.devices) {
+        if (pending.wantScreen && !pickedScreen) {
+          const ms = String(dev.mediaSource || "");
+          if (["screen", "window", "application", "browser"].includes(ms) || dev.type === "videoinput") {
+            allowed.appendElement(dev);
+            pickedScreen = true;
+            continue;
+          }
+        }
         if (pending.wantMic && !pickedMic && dev.type === "audioinput") {
           allowed.appendElement(dev);
           pickedMic = true;
         }
-        if (pending.wantCam && !pickedCam && dev.type === "videoinput") {
+        if (pending.wantCam && !pending.wantScreen && !pickedCam && dev.type === "videoinput") {
           allowed.appendElement(dev);
           pickedCam = true;
         }

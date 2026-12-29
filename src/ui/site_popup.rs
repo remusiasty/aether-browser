@@ -10,12 +10,43 @@ pub fn permission_display(perm: &str) -> (&'static str, Icon) {
         "microphone" => ("Use your Microphone", Icon::Mic),
         "camera" => ("Use your Camera", Icon::Camera),
         "camera-mic" => ("Use your Camera & Microphone", Icon::Camera),
+        "screen" => ("Share your Screen / Window", Icon::Window),
         "geo" | "geolocation" => ("Know your Location", Icon::Location),
-        "desktop-notification" => ("Send Notifications", Icon::Bell),
+        "desktop-notification" => ("Send Website Notifications", Icon::Bell),
         "persistent-storage" => ("Store Persistent Data", Icon::Folder),
-        _ => ("Access Device Features", Icon::Shield),
+        "midi" | "midi-sysex" => ("Access MIDI Devices", Icon::Flash),
+        "storage-access" => ("Access Embedded Cross-Site Cookies", Icon::Shield),
+        "pointerLock" => ("Lock Cursor / Pointer", Icon::Flash),
+        "xr" => ("Access VR / XR Headset & Sensors", Icon::Globe),
+        "autoplay-media" => ("Autoplay Audio & Video", Icon::Play),
+        "popup" => ("Open Pop-ups & Redirects", Icon::Window),
+        "clipboardRead" => ("Read Clipboard Contents", Icon::Copy),
+        _ => ("Access Device or Site Features", Icon::Shield),
     }
 }
+
+pub fn canonical_permission_key(perm: &str) -> &str {
+    match perm {
+        "geolocation" => "geo",
+        _ => perm,
+    }
+}
+
+pub const ALL_SITE_PERMISSIONS: &[(&str, &str, Icon)] = &[
+    ("camera", "Use Camera", Icon::Camera),
+    ("microphone", "Use Microphone", Icon::Mic),
+    ("screen", "Screen Sharing", Icon::Window),
+    ("geo", "Share Location", Icon::Location),
+    ("desktop-notification", "Notifications", Icon::Bell),
+    ("persistent-storage", "Persistent Storage", Icon::Folder),
+    ("midi", "MIDI Devices", Icon::Flash),
+    ("pointerLock", "Pointer Lock", Icon::Flash),
+    ("storage-access", "Cross-Site Storage Access", Icon::Shield),
+    ("xr", "VR / XR Devices", Icon::Globe),
+    ("autoplay-media", "Autoplay Media", Icon::Play),
+    ("popup", "Pop-ups & Redirects", Icon::Window),
+    ("clipboardRead", "Clipboard Access", Icon::Copy),
+];
 
 pub fn render_site_privacy_popup(
     ctx: &mut Context,
@@ -103,7 +134,7 @@ pub fn render_site_privacy_popup(
             for req in &pending_for_site {
                 let (perm_label, perm_icon) = permission_display(&req.permission);
                 let remember_mem = Id::new(("perm-rem", req.request_id.as_str()));
-                let mut remember: bool = ui.ctx.get(remember_mem);
+                let mut remember: bool = ui.ctx.try_get::<bool>(remember_mem).unwrap_or(true);
                 ui.card(|ui| {
                     ui.spacing = 6.0;
                     ui.horizontal(|ui| {
@@ -202,18 +233,39 @@ pub fn render_site_privacy_popup(
 
         // Site Permissions & Privacy Controls
         ui.separator();
-        ui.strong("Settings & Permissions");
+        let all_perms_mem = Id::new((id_source, "all_perms_open"));
+        let mut all_perms_open: bool = ui.ctx.get(all_perms_mem);
+        ui.horizontal(|ui| {
+            ui.strong("Settings & Permissions");
+            ui.spacer();
+            if ui
+                .add(
+                    Button::new(if all_perms_open { "Less" } else { "All (13)" })
+                        .small()
+                        .selected(all_perms_open)
+                        .static_press(),
+                )
+                .clicked
+            {
+                all_perms_open = !all_perms_open;
+                ui.ctx.set(all_perms_mem, all_perms_open);
+            }
+        });
 
-        for (perm_key, title, icon) in [
-            ("camera", "Use Camera", Icon::Camera),
-            ("microphone", "Use Microphone", Icon::Mic),
-            ("geolocation", "Share Location", Icon::Location),
-            ("desktop-notification", "Send Notifications", Icon::Bell),
-        ] {
+        let shown_perms = if all_perms_open {
+            ALL_SITE_PERMISSIONS
+        } else {
+            &ALL_SITE_PERMISSIONS[..5]
+        };
+        for &(perm_key, title, icon) in shown_perms {
             let current = state
                 .permissions
                 .iter()
-                .find(|p| p.origin == active_origin && p.permission == perm_key)
+                .find(|p| {
+                    p.origin == active_origin
+                        && canonical_permission_key(&p.permission)
+                            == canonical_permission_key(perm_key)
+                })
                 .map(|p| p.decision)
                 .unwrap_or(PermissionDecision::Prompt);
             let status_txt = match current {
@@ -545,61 +597,393 @@ pub fn render_extensions_action_rows(
     for ext in extensions {
         let is_pinned = pinned_extensions.contains(&ext.id);
         let mut en = ext.enabled;
-        let btn_w = (ui.available_width() - 124.0).clamp(136.0, 236.0);
-        ui.horizontal(|ui| {
+        let row_w = ui.available_width().max(260.0);
+        let icon_btn_w = ui.ctx.theme.control_height * 0.8;
+        let tgl_w = 60.0 * 0.84;
+        let gap = 6.0;
+        let row_h = icon_btn_w.max(28.0);
+        let row_r = ui.allocate(vec2(row_w, row_h));
+        let right_w = icon_btn_w * 2.0 + tgl_w + gap * 2.0;
+        let btn_w = (row_r.width() - right_w - gap).max(100.0);
+
+        let btn_r = Rect::from_min_size(
+            vec2(row_r.min.x, row_r.min.y + (row_h - icon_btn_w) * 0.5),
+            vec2(btn_w, icon_btn_w),
+        );
+        let pin_r = Rect::from_min_size(
+            vec2(
+                row_r.max.x - right_w,
+                row_r.min.y + (row_h - icon_btn_w) * 0.5,
+            ),
+            vec2(icon_btn_w, icon_btn_w),
+        );
+        let trash_r = Rect::from_min_size(
+            vec2(pin_r.max.x + gap, row_r.min.y + (row_h - icon_btn_w) * 0.5),
+            vec2(icon_btn_w, icon_btn_w),
+        );
+        let tgl_r = Rect::from_min_size(vec2(row_r.max.x - tgl_w, row_r.min.y), vec2(tgl_w, row_h));
+
+        ui.in_rect(
+            Id::new(("ext-row-btn-wrap", ext.id.as_str())),
+            btn_r,
+            |ui| {
+                let trigger_resp = ui.add(
+                    Button::new(&ext.name)
+                        .id(Id::new(("ext-row-action", ext.id.as_str())))
+                        .icon(Icon::Grid)
+                        .small()
+                        .selected(ext.enabled)
+                        .static_press()
+                        .width(btn_r.width()),
+                );
+                if trigger_resp.on_hover_text(ui, "Open").clicked {
+                    ui.ctx.set_popup(pop_id, false);
+                    commands.push(AppCommand::TriggerExtensionAction { id: ext.id.clone() });
+                }
+            },
+        );
+        ui.in_rect(
+            Id::new(("ext-row-pin-wrap", ext.id.as_str())),
+            pin_r,
+            |ui| {
+                if ui
+                    .add(
+                        Button::icon_only(Icon::Pin)
+                            .id(Id::new(("ext-row-pin", ext.id.as_str())))
+                            .small()
+                            .selected(is_pinned)
+                            .static_press(),
+                    )
+                    .on_hover_text(ui, if is_pinned { "Unpin" } else { "Pin to sidebar" })
+                    .clicked
+                {
+                    commands.push(AppCommand::ToggleExtensionPinned { id: ext.id.clone() });
+                }
+            },
+        );
+        ui.in_rect(
+            Id::new(("ext-row-trash-wrap", ext.id.as_str())),
+            trash_r,
+            |ui| {
+                if ui
+                    .add(
+                        Button::icon_only(Icon::Trash)
+                            .id(Id::new(("ext-row-del", ext.id.as_str())))
+                            .small()
+                            .static_press(),
+                    )
+                    .on_hover_text(ui, "Uninstall extension")
+                    .clicked
+                {
+                    commands.push(AppCommand::UninstallExtension { id: ext.id.clone() });
+                }
+            },
+        );
+        ui.in_rect(
+            Id::new(("ext-row-tgl-wrap", ext.id.as_str())),
+            tgl_r,
+            |ui| {
+                if ui
+                    .add(
+                        Toggle::new(&mut en)
+                            .id(Id::new(("ext-row-toggle", ext.id.as_str())))
+                            .scale(0.84),
+                    )
+                    .changed()
+                {
+                    commands.push(AppCommand::SetExtensionEnabled {
+                        id: ext.id.clone(),
+                        enabled: en,
+                    });
+                }
+            },
+        );
+    }
+}
+
+/// Renders a floating top-center Liquid Glass permission prompt notification when any site requests access.
+pub fn render_pending_permission_banner(
+    ctx: &mut Context,
+    viewport_rect: Rect,
+    state: &AppState,
+    commands: &mut Vec<AppCommand>,
+) -> Option<Rect> {
+    let req = state.pending_prompts.first()?;
+    let (perm_label, perm_icon) = permission_display(&req.permission);
+    let banner_w = 380.0f32.min((viewport_rect.width() - 28.0).max(260.0));
+    let banner_h = 128.0;
+    let banner_r = Rect::from_min_size(
+        vec2(
+            viewport_rect.center().x - banner_w * 0.5,
+            viewport_rect.min.y + 10.0,
+        ),
+        vec2(banner_w, banner_h),
+    );
+    let remember_mem = Id::new(("perm-rem-banner", req.request_id.as_str()));
+    let mut remember: bool = ctx.try_get::<bool>(remember_mem).unwrap_or(true);
+
+    Panel::new("aether-live-perm-banner", banner_r)
+        .corner(Corner::Radius(16.0))
+        .padding(12.0)
+        .order(Order::Popup)
+        .show(ctx, |ui| {
             ui.spacing = 6.0;
-            let trigger_resp = ui.add(
-                Button::new(&ext.name)
-                    .id(Id::new(("ext-row-action", ext.id.as_str())))
-                    .icon(Icon::Grid)
-                    .small()
-                    .selected(ext.enabled)
-                    .static_press()
-                    .width(btn_w),
-            );
-            ui.spacer();
-            if trigger_resp.on_hover_text(ui, "Open").clicked {
-                ui.ctx.set_popup(pop_id, false);
-                commands.push(AppCommand::TriggerExtensionAction { id: ext.id.clone() });
-            }
-            if ui
-                .add(
-                    Button::icon_only(Icon::Pin)
-                        .id(Id::new(("ext-row-pin", ext.id.as_str())))
-                        .small()
-                        .selected(is_pinned)
-                        .static_press(),
-                )
-                .on_hover_text(ui, if is_pinned { "Unpin" } else { "Pin to sidebar" })
-                .clicked
-            {
-                commands.push(AppCommand::ToggleExtensionPinned { id: ext.id.clone() });
-            }
-            if ui
-                .add(
-                    Button::icon_only(Icon::Trash)
-                        .id(Id::new(("ext-row-del", ext.id.as_str())))
-                        .small()
-                        .static_press(),
-                )
-                .on_hover_text(ui, "Uninstall extension")
-                .clicked
-            {
-                commands.push(AppCommand::UninstallExtension { id: ext.id.clone() });
-            }
-            if ui
-                .add(
-                    Toggle::new(&mut en)
-                        .id(Id::new(("ext-row-toggle", ext.id.as_str())))
-                        .scale(0.84),
-                )
-                .changed()
-            {
-                commands.push(AppCommand::SetExtensionEnabled {
-                    id: ext.id.clone(),
-                    enabled: en,
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                let icon_r = ui.allocate(Vec2::splat(28.0));
+                let accent = ui
+                    .ctx
+                    .theme
+                    .accent
+                    .ensure_contrast_on(ui.surface.darkness() > 0.5);
+                {
+                    let mut p = ui.painter();
+                    p.fill(icon_r, Corner::Capsule, accent.alpha(0.20));
+                    p.icon(icon_r.center(), 15.0, perm_icon, accent);
+                }
+                ui.scope(|ui| {
+                    ui.spacing = 2.0;
+                    ui.strong(&format!("{} requests permission", req.origin));
+                    ui.caption(perm_label);
                 });
-            }
+            });
+            ui.add(Checkbox::new(&mut remember, "Remember this decision"));
+            ui.ctx.set(remember_mem, remember);
+            ui.grid(2, 8.0, |ui, col| match col {
+                0 => {
+                    if ui
+                        .add(
+                            Button::new("Allow")
+                                .icon(Icon::Check)
+                                .small()
+                                .prominent()
+                                .static_press()
+                                .width(ui.available_width()),
+                        )
+                        .clicked
+                    {
+                        commands.push(AppCommand::RespondPermissionPrompt {
+                            request_id: req.request_id.clone(),
+                            allow: true,
+                            remember,
+                        });
+                    }
+                }
+                _ => {
+                    if ui
+                        .add(
+                            Button::new("Block")
+                                .icon(Icon::Close)
+                                .small()
+                                .static_press()
+                                .width(ui.available_width()),
+                        )
+                        .clicked
+                    {
+                        commands.push(AppCommand::RespondPermissionPrompt {
+                            request_id: req.request_id.clone(),
+                            allow: false,
+                            remember,
+                        });
+                    }
+                }
+            });
         });
+
+    Some(banner_r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::navigation::render_extensions_menu_popup;
+    use rust_glass::accessibility::Role;
+    use rust_glass::input::Event;
+
+    fn run_ext_menu_frame(
+        ctx: &mut Context,
+        anchor: Rect,
+        exts: &[ExtensionInfo],
+        t: f64,
+        events: &[Event],
+    ) -> Vec<AppCommand> {
+        let mut cmds = Vec::new();
+        ctx.begin_frame(vec2(800.0, 600.0), 1.0, t, events);
+        let _ = render_extensions_menu_popup(ctx, "test-ext-ham-pop", anchor, exts, &[], &mut cmds);
+        ctx.end_frame();
+        cmds
+    }
+
+    #[test]
+    fn extensions_menu_toggle_aligns_right_and_action_triggers() -> anyhow::Result<()> {
+        let mut ctx = Context::new();
+        ctx.set_accessibility(true);
+        let anchor = Rect::from_min_size(vec2(380.0, 12.0), vec2(32.0, 28.0));
+        let exts = vec![ExtensionInfo {
+            id: "vdh@example.org".to_owned(),
+            name: "Video DownloadHelper".to_owned(),
+            version: "9.0.0".to_owned(),
+            description: String::new(),
+            enabled: true,
+            temporarily_installed: false,
+            has_popup: true,
+            options_url: String::new(),
+            homepage_url: String::new(),
+            permissions: Vec::new(),
+        }];
+        let pop_id = Id::new("test-ext-ham-pop");
+        ctx.set_popup(pop_id, true);
+
+        let mut t = 0.1;
+        for _ in 0..8 {
+            let _ = run_ext_menu_frame(&mut ctx, anchor, &exts, t, &[]);
+            t += 0.05;
+        }
+
+        let nodes = ctx.access_nodes();
+        let Some(manage_r) = nodes
+            .iter()
+            .find(|n| n.label.contains("Manage Extensions"))
+            .map(|n| n.rect)
+        else {
+            anyhow::bail!("Manage Extensions button rendered");
+        };
+        let Some(amo_r) = nodes
+            .iter()
+            .find(|n| n.label == "AMO Store")
+            .map(|n| n.rect)
+        else {
+            anyhow::bail!("AMO Store button rendered");
+        };
+        let Some(tgl_r) = nodes
+            .iter()
+            .find(|n| matches!(n.role, Role::Switch))
+            .map(|n| n.rect)
+        else {
+            anyhow::bail!("Extension toggle rendered");
+        };
+        let Some(act_r) = nodes
+            .iter()
+            .find(|n| n.label.contains("Video DownloadHelper"))
+            .map(|n| n.rect)
+        else {
+            anyhow::bail!("Extension trigger button rendered");
+        };
+        assert!(
+            (tgl_r.max.x - manage_r.max.x).abs() <= 1.5,
+            "Toggle right edge ({}) should align flush with row right edge ({}, AMO Store={})",
+            tgl_r.max.x,
+            manage_r.max.x,
+            amo_r.max.x
+        );
+
+        let click = |ctx: &mut Context, t: &mut f64, pos: Vec2| -> Vec<AppCommand> {
+            let _ = run_ext_menu_frame(
+                ctx,
+                anchor,
+                &exts,
+                *t,
+                &[Event::PointerMoved(pos), Event::PointerDown],
+            );
+            *t += 0.016;
+            let out = run_ext_menu_frame(ctx, anchor, &exts, *t, &[Event::PointerUp]);
+            *t += 0.016;
+            out
+        };
+
+        let clicked_cmds = click(&mut ctx, &mut t, act_r.center());
+        assert!(
+            clicked_cmds
+                .iter()
+                .any(|c| matches!(c, AppCommand::TriggerExtensionAction { id } if id == "vdh@example.org")),
+            "Expected TriggerExtensionAction on click, got {clicked_cmds:?}"
+        );
+
+        ctx.set_popup(pop_id, true);
+        for _ in 0..8 {
+            let _ = run_ext_menu_frame(&mut ctx, anchor, &exts, t, &[]);
+            t += 0.05;
+        }
+        let Some(tgl_r2) = ctx
+            .access_nodes()
+            .iter()
+            .find(|n| matches!(n.role, Role::Switch))
+            .map(|n| n.rect)
+        else {
+            anyhow::bail!("Toggle rect after reopen");
+        };
+        let tgl_cmds = click(&mut ctx, &mut t, tgl_r2.center());
+        assert!(
+            tgl_cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::SetExtensionEnabled { id, enabled: false } if id == "vdh@example.org"
+            )),
+            "Expected SetExtensionEnabled(false), got {tgl_cmds:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn floating_permission_banner_renders_and_allows_prompt() -> anyhow::Result<()> {
+        let db = crate::storage::Database::open_in_memory()?;
+        let prof = crate::browser::BrowserProfile::from_root(
+            "default",
+            &std::env::temp_dir().join("aether-perm-banner-test"),
+        );
+        let mut state = crate::core::lifecycle::bootstrap_state(&db, prof)?;
+        state
+            .pending_prompts
+            .push(crate::core::state::PendingPermissionPrompt {
+                request_id: "perm-99".to_owned(),
+                origin: "https://meet.example.com".to_owned(),
+                permission: "persistent-storage".to_owned(),
+            });
+
+        let mut ctx = Context::new();
+        ctx.set_accessibility(true);
+        let vp = Rect::from_min_size(vec2(100.0, 80.0), vec2(1000.0, 700.0));
+        let mut t = 0.1;
+        for _ in 0..4 {
+            let mut cmds = Vec::new();
+            ctx.begin_frame(vec2(1280.0, 900.0), 1.0, t, &[]);
+            let banner = render_pending_permission_banner(&mut ctx, vp, &state, &mut cmds);
+            ctx.end_frame();
+            assert!(banner.is_some());
+            t += 0.05;
+        }
+        let Some(allow_r) = ctx
+            .access_nodes()
+            .iter()
+            .find(|n| n.label == "Allow")
+            .map(|n| n.rect)
+        else {
+            anyhow::bail!("Allow button in permission banner");
+        };
+        let mut dummy = Vec::new();
+        ctx.begin_frame(
+            vec2(1280.0, 900.0),
+            1.0,
+            t,
+            &[Event::PointerMoved(allow_r.center()), Event::PointerDown],
+        );
+        let _ = render_pending_permission_banner(&mut ctx, vp, &state, &mut dummy);
+        ctx.end_frame();
+        t += 0.016;
+        let mut out_cmds = Vec::new();
+        ctx.begin_frame(vec2(1280.0, 900.0), 1.0, t, &[Event::PointerUp]);
+        let _ = render_pending_permission_banner(&mut ctx, vp, &state, &mut out_cmds);
+        ctx.end_frame();
+        assert!(
+            out_cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::RespondPermissionPrompt {
+                    request_id,
+                    allow: true,
+                    remember: true
+                } if request_id == "perm-99"
+            )),
+            "Expected Allow+Remember command, got {out_cmds:?}"
+        );
+        Ok(())
     }
 }

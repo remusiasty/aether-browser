@@ -651,7 +651,7 @@ fn flow(
         PopupFrom::Point(_) => popup_presence(t),
     };
     let presence = s.cover;
-    let (m, darkness, glow) = match from {
+    let (mut m, darkness, glow) = match from {
         PopupFrom::Glass {
             material,
             darkness,
@@ -665,6 +665,26 @@ fn flow(
         ),
         _ => (ctx.theme.regular.lerp(&ctx.theme.thick, k), None, None),
     };
+    // Prevent Order::Popup menus/popouts over Sidebar or Top Bar glass from oversaturating
+    // overlapping layers or pulling wallpaper color onto popup borders.
+    m.saturation = m.saturation.min(0.84);
+    m.light_spill = 0.0;
+    m.dispersion = 0.0;
+    m.shadow_tint = 0.0;
+    m.blur = m.blur.max(22.0);
+    if ctx.theme.regular.refraction <= 0.05 {
+        m.refraction = 0.0;
+        m.outer_refraction = 0.0;
+        m.depth = 0.0;
+        m.outer_depth = 0.0;
+        m.pinch = 0.0;
+        m.inner_glow = 0.0;
+        m.inner_shadow = 0.0;
+        m.dark_edge = 0.0;
+        m.edge_sides = 0.0;
+        m.rim = m.rim.min(0.22);
+        m.rim_base = 0.65;
+    }
     let mut g = Glass::new(shape, corner, m).presence(presence);
     if let Some(own) = beside {
         // The blend comes and goes with the glass, so neither end jumps.

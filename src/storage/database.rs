@@ -629,6 +629,13 @@ impl Database {
         })
     }
 
+    pub fn clear_all_permissions(&self) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM site_permissions", [])?;
+            Ok(())
+        })
+    }
+
     pub fn list_permissions(&self) -> Result<Vec<PermissionRecord>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

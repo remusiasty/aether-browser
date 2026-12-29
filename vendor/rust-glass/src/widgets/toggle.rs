@@ -99,8 +99,10 @@ impl Widget for Toggle<'_> {
         let before = *self.on;
         let drag = drag_target(ui.ctx, id, &r, ox, d.pos.value, x0, x1, 5.0 * k);
         let mid = (x0 + x1) * 0.5;
+        let travel = (x1 - x0).abs().max(1.0);
         if r.released {
-            *self.on = if drag.moved {
+            let dragged_across = drag.moved && drag.max_dx > travel * 0.65;
+            *self.on = if dragged_across {
                 d.pos.value > mid
             } else {
                 !before

@@ -530,7 +530,12 @@ function handleCommand(cmd) {
           const entry = { win: devWin, controller: null, pending: [] };
           sessions.set(devSid, entry);
         } else {
-          selectDevToolsToolOrNode(browserId, toolId, null);
+          const existingDev = sessions.get(devSid);
+          if (existingDev?.controller?.handleCommand) {
+            existingDev.controller.handleCommand({ cmd: "select_tool", tool_id: toolId });
+          } else {
+            selectDevToolsToolOrNode(browserId, toolId, null);
+          }
         }
 
         if (inspectEl && domRef) {
@@ -972,6 +977,55 @@ function handleCommand(cmd) {
           if (!ack.wrappedJSObject.handled) {
             Services.obs.notifyObservers(ack, "aether-trigger-sidebar-action", extId);
           }
+          if (!ack.wrappedJSObject.handled) {
+            try {
+              const policy = WebExtensionPolicy?.getByID?.(extId);
+              const ext = policy?.extension;
+              if (ext) {
+                try {
+                  await ext.wakeupBackground?.();
+                } catch (_e) {}
+                for (const modName of ["browserAction", "pageAction", "sidebarAction"]) {
+                  try {
+                    const api = await ext.apiManager?.asyncGetAPI(modName, ext);
+                    if (api?.onManifestEntry && !api._actionObserver && !api._sidebarObserver) {
+                      await api.onManifestEntry(modName);
+                    }
+                  } catch (_e) {}
+                }
+                Services.obs.notifyObservers(ack, "aether-trigger-ext-action", extId);
+                if (!ack.wrappedJSObject.handled) {
+                  Services.obs.notifyObservers(ack, "aether-trigger-sidebar-action", extId);
+                }
+              }
+              if (!ack.wrappedJSObject.handled && ext) {
+                const m = ext.manifest || {};
+                const rawPopup =
+                  m.browser_action?.default_popup ||
+                  m.action?.default_popup ||
+                  m.page_action?.default_popup ||
+                  m.sidebar_action?.default_panel ||
+                  "";
+                if (rawPopup) {
+                  let resolvedUrl = String(rawPopup);
+                  try {
+                    if (ext.baseURI) {
+                      resolvedUrl = ext.baseURI.resolve(rawPopup);
+                    }
+                  } catch (_e) {}
+                  ack.wrappedJSObject.handled = true;
+                  sendEvent({
+                    event: "extension_popup_open",
+                    extension_id: extId,
+                    title: String(ext.name || addon?.name || extId),
+                    url: resolvedUrl,
+                    width: 440,
+                    height: 560,
+                  });
+                }
+              }
+            } catch (e) {}
+          }
           if (!ack.wrappedJSObject.handled && addon) {
             const fallbackUrl = addon.optionsURL || addon.homepageURL || "";
             if (fallbackUrl) {
@@ -993,6 +1047,20 @@ function handleCommand(cmd) {
       const remember = !!cmd.remember;
       const pending = pendingPrompts.get(reqId);
       pendingPrompts.delete(reqId);
+      if (remember && pending?.origin && pending?.permission) {
+        try {
+          const principal = Services.scriptSecurityManager.createContentPrincipal(
+            Services.io.newURI(pending.origin),
+            {}
+          );
+          const action = allow
+            ? Ci.nsIPermissionManager.ALLOW_ACTION
+            : Ci.nsIPermissionManager.DENY_ACTION;
+          for (const key of expandPermissionKeys(pending.permission)) {
+            Services.perms.addFromPrincipal(principal, key, action);
+          }
+        } catch (e) {}
+      }
       if (reqId.startsWith("gum:")) {
         const callID = reqId.slice(4);
         try {
@@ -1003,17 +1071,6 @@ function handleCommand(cmd) {
         } catch (e) {}
       } else if (pending?.request) {
         try {
-          if (remember && pending.origin && pending.permission) {
-            const principal = Services.scriptSecurityManager.createContentPrincipal(
-              Services.io.newURI(pending.origin),
-              {}
-            );
-            Services.perms.addFromPrincipal(
-              principal,
-              pending.permission,
-              allow ? Ci.nsIPermissionManager.ALLOW_ACTION : Ci.nsIPermissionManager.DENY_ACTION
-            );
-          }
           if (allow) {
             pending.request.allow();
           } else {
@@ -1032,12 +1089,22 @@ function handleCommand(cmd) {
         if (origin && perm) {
           const uri = Services.io.newURI(origin);
           const principal = Services.scriptSecurityManager.createContentPrincipal(uri, {});
-          if (decision === "allow") {
-            Services.perms.addFromPrincipal(principal, perm, Ci.nsIPermissionManager.ALLOW_ACTION);
-          } else if (decision === "deny" || decision === "block") {
-            Services.perms.addFromPrincipal(principal, perm, Ci.nsIPermissionManager.DENY_ACTION);
-          } else {
-            Services.perms.removeFromPrincipal(principal, perm);
+          for (const key of expandPermissionKeys(perm)) {
+            if (decision === "allow") {
+              Services.perms.addFromPrincipal(
+                principal,
+                key,
+                Ci.nsIPermissionManager.ALLOW_ACTION
+              );
+            } else if (decision === "deny" || decision === "block") {
+              Services.perms.addFromPrincipal(
+                principal,
+                key,
+                Ci.nsIPermissionManager.DENY_ACTION
+              );
+            } else {
+              Services.perms.removeFromPrincipal(principal, key);
+            }
           }
         }
       } catch (e) {}
@@ -1743,6 +1810,78 @@ const extensionPopupObserver = {
   },
 };
 
+function expandPermissionKeys(perm) {
+  const p = String(perm || "").trim();
+  if (p === "geo" || p === "geolocation") {
+    return ["geo", "geolocation"];
+  }
+  if (p === "camera-mic") {
+    return ["camera", "microphone"];
+  }
+  if (p === "midi" || p === "midi-sysex") {
+    return ["midi", "midi-sysex"];
+  }
+  return p ? [p] : [];
+}
+
+function defaultPermissionPrefDecision(perm) {
+  const prefMap = {
+    geo: "permissions.default.geo",
+    geolocation: "permissions.default.geo",
+    camera: "permissions.default.camera",
+    microphone: "permissions.default.microphone",
+    "desktop-notification": "permissions.default.desktop-notification",
+    xr: "permissions.default.xr",
+    "persistent-storage": "aether.perm.default.persistent-storage",
+    midi: "aether.perm.default.midi",
+    "midi-sysex": "aether.perm.default.midi",
+    pointerLock: "aether.perm.default.pointerLock",
+  };
+  const pref = prefMap[perm];
+  if (!pref) {
+    return 0;
+  }
+  try {
+    return Services.prefs.getIntPref(pref, 0);
+  } catch (e) {
+    return 0;
+  }
+}
+
+function checkPermissionForOrigin(origin, perm) {
+  if (!origin || origin === "This website" || !perm) {
+    return Ci.nsIPermissionManager.UNKNOWN_ACTION;
+  }
+  try {
+    const uri = Services.io.newURI(origin);
+    const principal = Services.scriptSecurityManager.createContentPrincipal(uri, {});
+    const keys = expandPermissionKeys(perm);
+    let allAllow = keys.length > 0;
+    for (const k of keys) {
+      let st = Ci.nsIPermissionManager.UNKNOWN_ACTION;
+      try {
+        st = Services.perms.testExactPermissionFromPrincipal(principal, k);
+      } catch (_e) {}
+      if (st === Ci.nsIPermissionManager.UNKNOWN_ACTION) {
+        const def = defaultPermissionPrefDecision(k);
+        if (def === 1) st = Ci.nsIPermissionManager.ALLOW_ACTION;
+        else if (def === 2) st = Ci.nsIPermissionManager.DENY_ACTION;
+      }
+      if (st === Ci.nsIPermissionManager.DENY_ACTION) {
+        return Ci.nsIPermissionManager.DENY_ACTION;
+      }
+      if (st !== Ci.nsIPermissionManager.ALLOW_ACTION) {
+        allAllow = false;
+      }
+    }
+    return allAllow
+      ? Ci.nsIPermissionManager.ALLOW_ACTION
+      : Ci.nsIPermissionManager.UNKNOWN_ACTION;
+  } catch (_e) {
+    return Ci.nsIPermissionManager.UNKNOWN_ACTION;
+  }
+}
+
 const permissionPromptObserver = {
   observe(_subject, topic, data) {
     if (topic !== "aether-permission-prompt") {
@@ -1750,14 +1889,93 @@ const permissionPromptObserver = {
     }
     try {
       const payload = JSON.parse(data);
+      const reqId = String(payload.request_id || "");
+      const origin = String(payload.origin || "This website");
+      const perm = String(payload.permission || "media");
+      if (reqId.startsWith("gum:")) {
+        const decision = checkPermissionForOrigin(origin, perm);
+        if (
+          decision === Ci.nsIPermissionManager.ALLOW_ACTION ||
+          decision === Ci.nsIPermissionManager.DENY_ACTION
+        ) {
+          const callID = reqId.slice(4);
+          try {
+            const { resolveGUMResponse } = ChromeUtils.importESModule(
+              "resource://aetherapp/content/AetherWebRTCParent.sys.mjs"
+            );
+            resolveGUMResponse(callID, decision === Ci.nsIPermissionManager.ALLOW_ACTION);
+          } catch (_e) {}
+          return;
+        }
+        pendingPrompts.set(reqId, { request: null, origin, permission: perm });
+      }
       sendEvent({
         event: "permission_prompt",
-        request_id: String(payload.request_id || ""),
-        origin: String(payload.origin || "This website"),
-        permission: String(payload.permission || "media"),
+        request_id: reqId,
+        origin,
+        permission: perm,
       });
     } catch (e) {}
   },
+};
+
+const AETHER_ALERTS_CID = Components.ID("{c3d94e82-5b11-48f3-a209-44226688aabb}");
+const aetherAlertsServiceFactory = {
+  createInstance(iid) {
+    return aetherAlertsService.QueryInterface(iid);
+  },
+};
+const aetherAlertsService = {
+  QueryInterface: ChromeUtils.generateQI(["nsIAlertsService"]),
+  showAlert(alert, alertListener) {
+    try {
+      const origin = alert?.principal?.originNoSuffix || String(alert?.name || "Website");
+      const title = String(alert?.title || "Website Notification");
+      const body = String(alert?.text || "");
+      sendEvent({
+        event: "site_notification",
+        origin,
+        title,
+        body,
+      });
+      if (alertListener) {
+        try {
+          alertListener.observe(null, "alertshow", alert?.cookie || "");
+        } catch (_e) {}
+        setTimeout(() => {
+          try {
+            alertListener.observe(null, "alertfinished", alert?.cookie || "");
+          } catch (_e) {}
+        }, 3500);
+      }
+    } catch (e) {}
+  },
+  showAlertNotification(
+    imageUrl,
+    title,
+    text,
+    _textClickable,
+    cookie,
+    alertListener,
+    name,
+    _dir,
+    _lang,
+    _data,
+    principal
+  ) {
+    this.showAlert(
+      {
+        imageURL: imageUrl,
+        title,
+        text,
+        cookie,
+        name,
+        principal,
+      },
+      alertListener
+    );
+  },
+  closeAlert(_name) {},
 };
 
 const AETHER_PERM_PROMPT_CID = Components.ID("{b7f2c9a1-7e5d-41c8-8a3f-1234567890ef}");
@@ -1779,12 +1997,23 @@ const aetherContentPermPrompt = {
       const principal = request.topLevelPrincipal || request.principal;
       const origin = principal?.originNoSuffix || "This website";
       try {
-        const stored = Services.perms.testExactPermissionFromPrincipal(principal, permType);
-        if (stored === Ci.nsIPermissionManager.ALLOW_ACTION) {
+        for (const key of expandPermissionKeys(permType)) {
+          const stored = Services.perms.testExactPermissionFromPrincipal(principal, key);
+          if (stored === Ci.nsIPermissionManager.ALLOW_ACTION) {
+            request.allow();
+            return;
+          }
+          if (stored === Ci.nsIPermissionManager.DENY_ACTION) {
+            request.cancel();
+            return;
+          }
+        }
+        const defDecision = defaultPermissionPrefDecision(permType);
+        if (defDecision === 1) {
           request.allow();
           return;
         }
-        if (stored === Ci.nsIPermissionManager.DENY_ACTION) {
+        if (defDecision === 2) {
           request.cancel();
           return;
         }
@@ -1977,6 +2206,16 @@ window.addEventListener(
             "Aether Content Permission Prompt",
             "@mozilla.org/content-permission/prompt;1",
             aetherContentPermPromptFactory
+          );
+      } catch (e) {}
+      try {
+        Components.manager
+          .QueryInterface(Ci.nsIComponentRegistrar)
+          .registerFactory(
+            AETHER_ALERTS_CID,
+            "Aether Alerts Service",
+            "@mozilla.org/alerts-service;1",
+            aetherAlertsServiceFactory
           );
       } catch (e) {}
       Services.obs.addObserver(addonInstallObserver, "webextension-permission-prompt");

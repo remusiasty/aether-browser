@@ -178,6 +178,30 @@ fn spawn_gecko_runtime(
 
 impl AetherBrowserApp {
     fn new(db: Database, state: AppState) -> Self {
+        let hw_webrender = cfg!(target_os = "windows")
+            && state.config.browser.hardware_acceleration
+            && !state.config.glass.low_end_mode;
+        let (engine, raw_rx) = spawn_gecko_runtime(&state.profile.gecko_profile_dir, hw_webrender);
+        Self::with_engine(db, state, engine, Some(raw_rx), hw_webrender)
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        db: Database,
+        state: AppState,
+    ) -> (Self, mpsc::UnboundedReceiver<EngineCommand>) {
+        let (engine, cmd_rx) = GeckoEngineHost::for_test();
+        let app = Self::with_engine(db, state, engine, None, false);
+        (app, cmd_rx)
+    }
+
+    fn with_engine(
+        db: Database,
+        state: AppState,
+        engine: GeckoEngineHost,
+        raw_event_rx: Option<mpsc::UnboundedReceiver<EngineEvent>>,
+        hw_webrender: bool,
+    ) -> Self {
         let initial_url = state
             .active_tab()
             .map(|t| t.url.clone())
@@ -188,18 +212,13 @@ impl AetherBrowserApp {
         let (ui_event_tx, ui_event_rx) = std_mpsc::channel();
         let (updater_tx, updater_rx) = std_mpsc::channel();
 
-        let hw_webrender = cfg!(target_os = "windows")
-            && state.config.browser.hardware_acceleration
-            && !state.config.glass.low_end_mode;
-        let (engine, raw_rx) = spawn_gecko_runtime(&state.profile.gecko_profile_dir, hw_webrender);
-
         let active_sid = state.active_session_id().map(str::to_owned);
         Self {
             state,
             db,
             engine,
             adblock,
-            raw_event_rx: Some(raw_rx),
+            raw_event_rx,
             ui_event_tx,
             ui_event_rx,
             updater_tx,
@@ -522,27 +541,11 @@ impl AetherBrowserApp {
             if let Ok(mut guard) = self.active_sid_for_pump.lock() {
                 *guard = Some(active_sid.clone());
             }
-            if let Some(upd) = self
-                .engine
-                .poll_frame_update(&active_sid, &mut self.frame_scratch)
-            {
-                let is_dxgi = matches!(upd, FrameUpdate::Dxgi(_));
-                self.frames
-                    .insert(active_sid.clone(), PendingFrame::from(upd));
-                if is_dxgi && self.frame_scratch.capacity() > 64 * 1024 {
-                    self.frame_scratch = Vec::new();
-                }
-            }
+            self.poll_and_store_frame(&active_sid);
         }
 
         if self.state.active_extension_popup.is_some() {
-            if let Some(upd) = self
-                .engine
-                .poll_frame_update(EXT_POPUP_SESSION_ID, &mut self.frame_scratch)
-            {
-                self.frames
-                    .insert(EXT_POPUP_SESSION_ID.to_owned(), PendingFrame::from(upd));
-            }
+            self.poll_and_store_frame(EXT_POPUP_SESSION_ID);
             ctx.request_repaint_after(Duration::from_millis(32));
         }
 
@@ -551,11 +554,8 @@ impl AetherBrowserApp {
             .devtools
             .as_ref()
             .map(|d| d.devtools_session_id.clone())
-            && let Some(upd) = self
-                .engine
-                .poll_frame_update(&dev_sid, &mut self.frame_scratch)
         {
-            self.frames.insert(dev_sid, PendingFrame::from(upd));
+            self.poll_and_store_frame(&dev_sid);
         }
 
         let active_keep = self.state.active_session_id().map(str::to_owned);
@@ -590,6 +590,18 @@ impl AetherBrowserApp {
                 self.sync_runtime_prefs_to_gecko();
                 self.sync_adblock_rules_to_gecko();
                 self.sync_containers_to_gecko();
+                for perm in &self.state.permissions {
+                    let dec_str = match perm.decision {
+                        PermissionDecision::Allow => "allow",
+                        PermissionDecision::Deny => "deny",
+                        PermissionDecision::Prompt => "prompt",
+                    };
+                    let _ = self.engine.send(EngineCommand::SetSitePermission {
+                        origin: perm.origin.clone(),
+                        permission: perm.permission.clone(),
+                        decision: dec_str.to_owned(),
+                    });
+                }
                 let _ = self.engine.send(EngineCommand::ListExtensions);
                 let (w, h) = self.last_sent_size.unwrap_or((1024, 720));
                 self.create_restored_tab_sessions(w, h);
@@ -618,7 +630,44 @@ impl AetherBrowserApp {
                     });
                 }
             }
-            EngineEvent::SessionCreated { .. } | EngineEvent::FrameReady { .. } => {}
+            EngineEvent::SessionCreated { session_id, .. } => {
+                if self.is_foreground_session(&session_id) {
+                    let is_overlay = session_id == EXT_POPUP_SESSION_ID
+                        || self
+                            .state
+                            .devtools
+                            .as_ref()
+                            .is_some_and(|d| d.devtools_session_id == session_id);
+                    let _ = self.engine.send(EngineCommand::SetActive {
+                        session_id: session_id.clone(),
+                        active: true,
+                    });
+                    let target_size = if is_overlay {
+                        self.session_sizes.get(&session_id).copied()
+                    } else {
+                        self.session_sizes
+                            .get(&session_id)
+                            .copied()
+                            .or(self.last_sent_size)
+                    };
+                    if let Some((w, h)) = target_size {
+                        let _ = self.engine.send(EngineCommand::Resize {
+                            session_id: session_id.clone(),
+                            width: w,
+                            height: h,
+                            scale_factor: ctx.pixels_per_point,
+                        });
+                    }
+                    self.poll_and_store_frame(&session_id);
+                    ctx.request_repaint();
+                }
+            }
+            EngineEvent::FrameReady { session_id, .. } => {
+                if self.is_foreground_session(&session_id) {
+                    self.poll_and_store_frame(&session_id);
+                    ctx.request_repaint();
+                }
+            }
             EngineEvent::TitleChanged { session_id, title } => {
                 if let Some(idx) = self.state.tabs.iter().position(|t| t.id == session_id) {
                     let is_active = idx == self.state.active_tab_index;
@@ -817,6 +866,30 @@ impl AetherBrowserApp {
                     .find(|p| p.gecko_session_id == session_id)
                 {
                     panel.is_loading = is_loading;
+                }
+                if !is_loading
+                    && self.state.active_session_id() == Some(session_id.as_str())
+                    && !self.frames.contains_key(&session_id)
+                {
+                    self.poll_and_store_frame(&session_id);
+                    let _ = self.engine.send(EngineCommand::SetActive {
+                        session_id: session_id.clone(),
+                        active: true,
+                    });
+                    if let Some((w, h)) = self
+                        .session_sizes
+                        .get(&session_id)
+                        .copied()
+                        .or(self.last_sent_size)
+                    {
+                        let _ = self.engine.send(EngineCommand::Resize {
+                            session_id,
+                            width: w,
+                            height: h,
+                            scale_factor: ctx.pixels_per_point,
+                        });
+                    }
+                    ctx.request_repaint();
                 }
             }
             EngineEvent::LoadError {
@@ -1027,14 +1100,13 @@ impl AetherBrowserApp {
                     url: url.clone(),
                     width: pop_w,
                     height: pop_h,
+                    just_opened: true,
                 });
                 let scale = ctx.pixels_per_point.max(1.0);
-                let px_w = ((pop_w as f32) * scale).round() as u32;
-                let px_h = ((pop_h as f32) * scale).round() as u32;
                 let _ = self.engine.send(EngineCommand::CreateSession {
                     session_id: EXT_POPUP_SESSION_ID.to_owned(),
-                    width: px_w,
-                    height: px_h,
+                    width: pop_w,
+                    height: pop_h,
                     private_mode: false,
                     user_context_id: 0,
                     initial_url: Some(url),
@@ -1045,8 +1117,8 @@ impl AetherBrowserApp {
                 });
                 let _ = self.engine.send(EngineCommand::Resize {
                     session_id: EXT_POPUP_SESSION_ID.to_owned(),
-                    width: px_w,
-                    height: px_h,
+                    width: pop_w,
+                    height: pop_h,
                     scale_factor: scale,
                 });
                 self.session_sizes
@@ -1107,17 +1179,19 @@ impl AetherBrowserApp {
                         permission,
                     });
                 }
-                if !self.state.sidebar.show_top_bar && self.state.sidebar.sidebar_enabled {
-                    if !self.state.sidebar.visible {
-                        self.state.sidebar.hover_open = true;
-                    }
-                    ctx.set_popup(Id::new("aether-sidebar-site-privacy"), true);
+                ctx.request_repaint();
+            }
+            EngineEvent::SiteNotification {
+                origin,
+                title,
+                body,
+            } => {
+                let msg = if body.is_empty() {
+                    format!("{origin}: {title}")
                 } else {
-                    if !self.state.sidebar.show_top_bar {
-                        self.state.sidebar.show_top_bar = true;
-                    }
-                    ctx.set_popup(Id::new("aether-nav-site-privacy"), true);
-                }
+                    format!("{origin} — {title}: {body}")
+                };
+                self.show_toast(msg, ctx);
                 ctx.request_repaint();
             }
             EngineEvent::CursorChanged { session_id, cursor } => {
@@ -1375,6 +1449,7 @@ impl AetherBrowserApp {
                     target_url
                 };
                 self.focus_url_next_frame = true;
+                self.save_config_now();
             }
             AppCommand::NewTab { url, private_mode } => {
                 let prev_sid = self.state.active_session_id().map(str::to_owned);
@@ -2346,7 +2421,6 @@ impl AetherBrowserApp {
             }
             AppCommand::SelectSidebarSection(section) => {
                 self.state.sidebar.select_section(section);
-                self.state.config.sidebar.default_section = section.normalized();
                 if section.normalized() == SidebarSection::Downloads {
                     self.state.unseen_downloads = 0;
                 }
@@ -2356,6 +2430,13 @@ impl AetherBrowserApp {
                 } else if !self.state.sidebar.visible {
                     self.state.sidebar.hover_open = true;
                 }
+                self.save_config_now();
+            }
+            AppCommand::SetDefaultSidebarSection(section) => {
+                let norm = section.normalized();
+                self.state.sidebar.default_section = norm;
+                self.state.sidebar.select_section(norm);
+                self.state.config.sidebar.default_section = norm;
                 self.save_config_now();
             }
             AppCommand::AddWebPanel {
@@ -2614,9 +2695,30 @@ impl AetherBrowserApp {
                 self.schedule_config_save(ctx);
             }
             AppCommand::UpdateBrowserSettings(browser) => {
+                let hw_changed = self.state.config.browser.hardware_acceleration
+                    != browser.hardware_acceleration;
                 self.state.config.browser = browser;
+                if hw_changed {
+                    if !self.state.config.browser.hardware_acceleration {
+                        ctx.quality = rust_glass::Quality::Reduced;
+                    } else {
+                        ctx.quality =
+                            to_glass_quality(self.state.config.glass.effective_gpu_quality());
+                    }
+                    self.show_toast(
+                        "Hardware Acceleration updated — click Relaunch Browser in Settings to apply",
+                        ctx,
+                    );
+                }
                 self.sync_runtime_prefs_to_gecko();
                 self.save_config_now();
+            }
+            AppCommand::RelaunchBrowser => {
+                self.shutdown();
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+                ctx.close_window();
             }
             AppCommand::UpdatePrivacySettings(privacy) => {
                 self.state.config.privacy = privacy;
@@ -2890,9 +2992,9 @@ impl AetherBrowserApp {
                             let _ = self.db.set_permission(&prompt.origin, "camera", dec);
                             let _ = self.db.set_permission(&prompt.origin, "microphone", dec);
                         } else {
-                            let _ = self
-                                .db
-                                .set_permission(&prompt.origin, &prompt.permission, dec);
+                            let canon =
+                                crate::ui::site_popup::canonical_permission_key(&prompt.permission);
+                            let _ = self.db.set_permission(&prompt.origin, canon, dec);
                         }
                         if let Ok(perms) = self.db.list_permissions() {
                             self.state.permissions = perms;
@@ -2910,7 +3012,8 @@ impl AetherBrowserApp {
                 permission,
                 decision,
             } => {
-                let _ = self.db.set_permission(&origin, &permission, decision);
+                let canon = crate::ui::site_popup::canonical_permission_key(&permission).to_owned();
+                let _ = self.db.set_permission(&origin, &canon, decision);
                 if let Ok(perms) = self.db.list_permissions() {
                     self.state.permissions = perms;
                 }
@@ -2921,9 +3024,22 @@ impl AetherBrowserApp {
                 };
                 let _ = self.engine.send(EngineCommand::SetSitePermission {
                     origin,
-                    permission,
+                    permission: canon,
                     decision: dec_str.to_owned(),
                 });
+            }
+            AppCommand::ResetAllSitePermissions => {
+                let old_perms = std::mem::take(&mut self.state.permissions);
+                self.state.pending_prompts.clear();
+                let _ = self.db.clear_all_permissions();
+                for perm in old_perms {
+                    let _ = self.engine.send(EngineCommand::SetSitePermission {
+                        origin: perm.origin,
+                        permission: perm.permission,
+                        decision: "prompt".to_owned(),
+                    });
+                }
+                self.show_toast("Cleared all stored per-site permissions", ctx);
             }
             AppCommand::ClearSiteDataActive { origin } => {
                 self.state.pending_prompts.retain(|p| p.origin != origin);
@@ -3263,6 +3379,7 @@ impl AetherBrowserApp {
                         open: true,
                         target_session_id: target_sid.clone(),
                         devtools_session_id: dev_sid.clone(),
+                        tool_id: tool_id.clone(),
                         dock_right,
                         split_ratio,
                     });
@@ -3881,8 +3998,9 @@ impl AetherBrowserApp {
                 Some(since) => {
                     if since.elapsed() >= Duration::from_millis(150) {
                         self.state.sidebar.hover_open = false;
-                        // Default user back to Tabs on next hover reveal after closing History/Bookmarks/etc.
-                        self.state.sidebar.active_section = SidebarSection::Tabs;
+                        // Default user back to configured default section on next hover reveal.
+                        self.state.sidebar.active_section =
+                            self.state.sidebar.default_section.normalized();
                         self.hover_leave_since = None;
                         ctx.request_repaint();
                     } else {
@@ -4414,14 +4532,43 @@ impl AetherBrowserApp {
         });
     }
 
+    fn poll_and_store_frame(&mut self, session_id: &str) {
+        if let Some(upd) = self
+            .engine
+            .poll_frame_update(session_id, &mut self.frame_scratch)
+        {
+            let is_dxgi = matches!(upd, FrameUpdate::Dxgi(_));
+            self.frames
+                .insert(session_id.to_owned(), PendingFrame::from(upd));
+            if is_dxgi && self.frame_scratch.capacity() > 64 * 1024 {
+                self.frame_scratch = Vec::new();
+            }
+        }
+    }
+
+    fn is_foreground_session(&self, sid: &str) -> bool {
+        self.state.active_session_id() == Some(sid)
+            || sid == EXT_POPUP_SESSION_ID
+            || self
+                .state
+                .devtools
+                .as_ref()
+                .is_some_and(|d| d.devtools_session_id == sid)
+    }
+
     fn activate_or_wake_tab_at(&mut self, idx: usize, prev_sid: Option<&str>, ctx: &mut Context) {
-        let Some((next_sid, ws_id, was_suspended)) = self
+        let Some((old_sid, ws_id, was_suspended)) = self
             .state
             .tabs
             .get(idx)
             .map(|tab| (tab.id.clone(), tab.workspace_id.clone(), tab.suspended))
         else {
             return;
+        };
+        let next_sid = if was_suspended {
+            format!("tab-{}", Uuid::new_v4())
+        } else {
+            old_sid.clone()
         };
         self.state.active_tab_index = idx;
         self.state.sidebar.active_web_panel_id = None;
@@ -4430,7 +4577,7 @@ impl AetherBrowserApp {
             .state
             .devtools
             .as_ref()
-            .is_some_and(|d| d.target_session_id != next_sid)
+            .is_some_and(|d| d.target_session_id != old_sid && d.target_session_id != next_sid)
         {
             self.close_devtools_pane(ctx);
         }
@@ -4442,9 +4589,21 @@ impl AetherBrowserApp {
             tab.last_active_at = Instant::now();
         }
         if was_suspended {
+            if let Some(fav) = self.tab_favicons.remove(&old_sid) {
+                self.tab_favicons.insert(next_sid.clone(), fav);
+            }
+            self.frames.remove(&old_sid);
+            self.session_sizes.remove(&old_sid);
+            self.image_cache.remove_session(ctx, &old_sid);
+            #[cfg(target_os = "windows")]
+            self.dxgi_importer.remove_session(&old_sid);
+            self.engine.remove_session_reader(&old_sid);
+
             let (t_id, t_priv, t_cid, t_init) = {
                 let tab = &mut self.state.tabs[idx];
+                tab.id = next_sid.clone();
                 tab.suspended = false;
+                tab.last_error = None;
                 let is_internal = parse_internal_page(&tab.url).is_some();
                 tab.load_state = if is_internal {
                     TabLoadState::Idle
@@ -4474,7 +4633,12 @@ impl AetherBrowserApp {
         if let Ok(mut guard) = self.active_sid_for_pump.lock() {
             *guard = Some(next_sid.clone());
         }
-        self.activate_gecko_session(prev_sid, &next_sid, ctx.pixels_per_point);
+        let effective_prev = if was_suspended {
+            prev_sid.filter(|&p| p != old_sid.as_str())
+        } else {
+            prev_sid
+        };
+        self.activate_gecko_session(effective_prev, &next_sid, ctx.pixels_per_point);
         self.sync_url_to_active_tab();
         self.refresh_container_scoped_views();
         if self
@@ -4772,6 +4936,8 @@ impl App for AetherBrowserApp {
             self.save_config_now();
         }
         ctx.quality = to_glass_quality(self.state.config.glass.effective_gpu_quality());
+        self.state.gpu_adapter_label = ctx.gpu_name.clone();
+        self.state.boot_hardware_acceleration = self.state.config.browser.hardware_acceleration;
         let can_use_dxgi = cfg!(target_os = "windows")
             && ctx.gpu_backend() == Some(rust_glass::wgpu::Backend::Dx12)
             && self.state.config.browser.hardware_acceleration
@@ -4789,6 +4955,7 @@ impl App for AetherBrowserApp {
             self.engine = engine;
             self.raw_event_rx = Some(raw_rx);
         }
+        self.state.hw_webrender_active = self.hw_webrender;
         self.restore_saved_favicons(ctx);
         let waker = ctx.waker();
         if let Ok(mut guard) = self.ui_waker.lock() {
@@ -4849,6 +5016,16 @@ impl App for AetherBrowserApp {
         self.drain_engine_and_frames(ctx);
         self.check_auto_sleep_tabs(ctx);
         self.process_shortcuts(ctx);
+        if self.state.sidebar.active_web_panel_id.is_none()
+            && self
+                .state
+                .tabs
+                .get(self.state.active_tab_index)
+                .is_some_and(|t| t.suspended)
+        {
+            let idx = self.state.active_tab_index;
+            self.activate_or_wake_tab_at(idx, None, ctx);
+        }
 
         if self.pending_config_save && !ctx.input.down {
             self.pending_config_save = false;
@@ -5318,11 +5495,15 @@ impl App for AetherBrowserApp {
                     rect: pop_rect,
                     session_id: EXT_POPUP_SESSION_ID,
                     frame: pop_frame,
+                    just_opened: ext_pop.just_opened,
                 },
                 &mut self.image_cache,
                 #[cfg(target_os = "windows")]
                 &mut self.dxgi_importer,
             );
+            if let Some(pop) = &mut self.state.active_extension_popup {
+                pop.just_opened = false;
+            }
             for pcmd in pop_cmds {
                 let _ = self.engine.send(pcmd);
             }
@@ -5462,10 +5643,18 @@ impl App for AetherBrowserApp {
             if let Some((ref dev, ref layout)) = dev_active
                 && dev.open
             {
+                blocked_rects.push(layout.bar_rect);
                 blocked_rects.push(layout.splitter_rect.expand(2.0));
                 let dw = layout.target_dev_rect.width().round().max(120.0) as u32;
                 let dh = layout.target_dev_rect.height().round().max(120.0) as u32;
-                if self.session_sizes.get(&dev.devtools_session_id).copied() != Some((dw, dh)) {
+                let dev_resize_due = self
+                    .last_gecko_resize_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(18))
+                    || !ctx.input.down;
+                if dev_resize_due
+                    && self.session_sizes.get(&dev.devtools_session_id).copied() != Some((dw, dh))
+                {
+                    self.last_gecko_resize_at = Some(Instant::now());
                     self.session_sizes
                         .insert(dev.devtools_session_id.clone(), (dw, dh));
                     let _ = self.engine.send(EngineCommand::Resize {
@@ -5498,6 +5687,14 @@ impl App for AetherBrowserApp {
                 || self.nav_popup_open
                 || self.state.active_extension_popup.is_some()
                 || self.state.page_context_menu.is_some();
+            if let Some(perm_rect) = crate::ui::site_popup::render_pending_permission_banner(
+                ctx,
+                page_rect,
+                &self.state,
+                &mut all_cmds,
+            ) {
+                blocked_rects.push(perm_rect);
+            }
             if let Some(find_rect) =
                 render_find_bar(ctx, page_rect, &mut self.state.find_bar, &mut all_cmds)
             {
@@ -5781,4 +5978,163 @@ pub fn run_browser(reset_first_run: bool) -> anyhow::Result<()> {
 
     rust_glass::run(options, app).map_err(|err| anyhow::anyhow!("Window runtime error: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::BrowserProfile;
+    use crate::config::NewTabBehavior;
+    use rust_glass::{App, FrameInfo};
+
+    fn test_app() -> anyhow::Result<(
+        AetherBrowserApp,
+        mpsc::UnboundedReceiver<EngineCommand>,
+        std::path::PathBuf,
+    )> {
+        let dir = std::env::temp_dir().join(format!("aether-app-test-{}", Uuid::new_v4()));
+        let profile = BrowserProfile::from_root("test", &dir);
+        let db = Database::open_in_memory()?;
+        let mut state = bootstrap_state(&db, profile)?;
+        state.config.browser.new_tab_behavior = NewTabBehavior::AetherStart;
+        state.tabs.clear();
+        state.tabs.push(Tab::new(
+            "pinned-tab-1".to_owned(),
+            "https://example.org/pinned".to_owned(),
+            false,
+        ));
+        state.tabs[0].pinned = true;
+        state.tabs[0].pinned_url = Some("https://example.org/pinned".to_owned());
+        state.tabs[0].suspended = false;
+        state.active_tab_index = 0;
+
+        let (mut app, cmd_rx) = AetherBrowserApp::new_for_test(db, state);
+        app.last_sent_size = Some((1200, 800));
+        Ok((app, cmd_rx, dir))
+    }
+
+    fn drain_cmds(rx: &mut mpsc::UnboundedReceiver<EngineCommand>) -> Vec<EngineCommand> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            out.push(cmd);
+        }
+        out
+    }
+
+    #[test]
+    fn pinned_tab_close_new_blank_tab_and_wake_lifecycle() -> anyhow::Result<()> {
+        let (mut app, mut cmd_rx, dir) = test_app()?;
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, 0.0, &[]);
+
+        // Closing the active pinned tab suspends it and opens Aether Start (aether://home), not about:blank.
+        app.handle_command(
+            AppCommand::CloseTab {
+                tab_id: "pinned-tab-1".to_owned(),
+            },
+            &mut ctx,
+        );
+        assert!(app.state.tabs[0].pinned);
+        assert!(app.state.tabs[0].suspended);
+        assert_eq!(app.state.tabs.len(), 2);
+        assert_eq!(app.state.active_tab_index, 1);
+        assert_eq!(app.state.tabs[1].url, "aether://home");
+        let _ = drain_cmds(&mut cmd_rx);
+
+        // Explicitly triggering NewBlankTab with AetherStart opens another aether://home tab.
+        app.handle_command(AppCommand::NewBlankTab, &mut ctx);
+        assert_eq!(app.state.tabs.len(), 3);
+        let extra_home_id = app.state.tabs[2].id.clone();
+        assert_eq!(app.state.tabs[2].url, "aether://home");
+        app.handle_command(
+            AppCommand::CloseTab {
+                tab_id: extra_home_id,
+            },
+            &mut ctx,
+        );
+        assert_eq!(app.state.tabs.len(), 2);
+        assert_eq!(app.state.active_tab_index, 1);
+        let _ = drain_cmds(&mut cmd_rx);
+
+        // Closing the remaining blank/home tab switches back to the pinned tab and wakes it with a fresh session ID.
+        let home_id = app.state.tabs[1].id.clone();
+        app.handle_command(AppCommand::CloseTab { tab_id: home_id }, &mut ctx);
+        assert_eq!(app.state.tabs.len(), 1);
+        assert_eq!(app.state.active_tab_index, 0);
+        assert!(!app.state.tabs[0].suspended);
+        let woke_sid = app.state.tabs[0].id.clone();
+        assert_ne!(woke_sid, "pinned-tab-1");
+        assert_eq!(app.state.tabs[0].load_state, TabLoadState::Loading);
+
+        let wake_cmds = drain_cmds(&mut cmd_rx);
+        assert!(wake_cmds.iter().any(|c| matches!(
+            c,
+            EngineCommand::CreateSession { session_id, initial_url, .. }
+                if session_id == &woke_sid && initial_url.as_deref() == Some("https://example.org/pinned")
+        )));
+        assert!(wake_cmds.iter().any(|c| matches!(
+            c,
+            EngineCommand::SetActive { session_id, active: true } if session_id == &woke_sid
+        )));
+
+        // When SessionCreated arrives from Gecko, App re-asserts SetActive(true) and Resize so headless compositing paints immediately.
+        app.handle_engine_event(
+            EngineEvent::SessionCreated {
+                session_id: woke_sid.clone(),
+                shm_name: String::new(),
+                shm_bytes: 0,
+                width: 1200,
+                height: 800,
+            },
+            &mut ctx,
+        );
+        let created_cmds = drain_cmds(&mut cmd_rx);
+        assert!(created_cmds.iter().any(|c| matches!(
+            c,
+            EngineCommand::SetActive { session_id, active: true } if session_id == &woke_sid
+        )));
+        assert!(created_cmds.iter().any(|c| matches!(
+            c,
+            EngineCommand::Resize { session_id, width: 1200, height: 800, .. } if session_id == &woke_sid
+        )));
+
+        // When LoadingChanged{is_loading: false} arrives with no frame yet, load_state clears to Idle and SetActive/Resize re-sync.
+        app.handle_engine_event(
+            EngineEvent::LoadingChanged {
+                session_id: woke_sid.clone(),
+                is_loading: false,
+            },
+            &mut ctx,
+        );
+        assert_eq!(app.state.tabs[0].load_state, TabLoadState::Idle);
+        let loaded_cmds = drain_cmds(&mut cmd_rx);
+        assert!(loaded_cmds.iter().any(|c| matches!(
+            c,
+            EngineCommand::SetActive { session_id, active: true } if session_id == &woke_sid
+        )));
+        assert!(loaded_cmds.iter().any(|c| matches!(
+            c,
+            EngineCommand::Resize { session_id, .. } if session_id == &woke_sid
+        )));
+
+        ctx.end_frame();
+
+        // Invariant guard: if active_tab_index ever points to a suspended tab at frame start, update() wakes it automatically.
+        let prev_sid = app.state.tabs[0].id.clone();
+        app.state.tabs[0].suspended = true;
+        app.state.tabs[0].load_state = TabLoadState::Idle;
+        ctx.begin_frame(vec2(1280.0, 820.0), 1.0, 0.1, &[]);
+        app.update(&mut ctx, &FrameInfo::default());
+        ctx.end_frame();
+        assert!(!app.state.tabs[0].suspended);
+        assert_ne!(app.state.tabs[0].id, prev_sid);
+        let invariant_cmds = drain_cmds(&mut cmd_rx);
+        assert!(invariant_cmds.iter().any(|c| matches!(
+            c,
+            EngineCommand::CreateSession { session_id, .. } if session_id == &app.state.tabs[0].id
+        )));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

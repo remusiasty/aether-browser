@@ -656,10 +656,9 @@ pub fn render_nav_bar(
 
     Panel::new("aether-nav-bar", props.rect)
         .corner(corner)
-        .padding(8.0)
+        .padding(6.0)
         .order(Order::Bar)
         .show(ctx, |ui| {
-            // Add extra 6px horizontal margin beyond panel padding so side buttons sit 14px clear of rounded ends.
             let inner = ui.max_rect.shrink2(vec2(6.0, 0.0));
             let btn_sz = 29.0;
             let gap = 6.0;
@@ -1268,9 +1267,10 @@ pub fn render_top_tab_strip(
     let mut popup_open = false;
     Panel::new("aether-top-tab-strip", strip_rect)
         .corner(Corner::Radius(15.0))
-        .padding(5.0)
+        .padding(6.0)
         .order(Order::Bar)
         .show(ctx, |ui| {
+            let inner_strip = ui.max_rect.shrink2(vec2(6.0, 0.0));
             let active_ws = state.config.active_workspace_id.as_str();
             let ws_tabs: Vec<(usize, &_)> = state
                 .tabs
@@ -1310,25 +1310,38 @@ pub fn render_top_tab_strip(
                     })
                     .count();
 
+            let grp_seen_mem = Id::new("aether-top-grp-born-map");
+            let mut grp_born: HashMap<String, f64> = ui.ctx.get(grp_seen_mem);
+            let init_seed = grp_born.is_empty() && !ws_groups.is_empty();
+            for grp in &ws_groups {
+                grp_born.entry(grp.id.clone()).or_insert(if init_seed {
+                    -10.0
+                } else {
+                    ui.ctx.time
+                });
+            }
+            grp_born.retain(|gid, _| state.tab_groups.iter().any(|g| &g.id == gid));
+            ui.ctx.set(grp_seen_mem, grp_born.clone());
+
             let add_w = 34.0;
             let pins_w = if pinned_tabs.is_empty() {
                 0.0
             } else {
-                pinned_tabs.len() as f32 * 37.0 + 6.0
+                pinned_tabs.len() as f32 * 38.0 + 12.0
             };
-            let tabs_area_w = (ui.max_rect.width() - add_w - 6.0).max(120.0);
-            let pill_h = (ui.max_rect.height() - 2.0).clamp(24.0, 32.0);
+            let tabs_area_w = (inner_strip.width() - add_w - 6.0).max(120.0);
+            let pill_h = inner_strip.height().clamp(24.0, 30.0);
             let folders_w = ws_groups.len() as f32 * 108.0;
             let rem_w = (tabs_area_w - pins_w - folders_w).max(120.0);
-            let pill_w = ((rem_w - (visible_regular_count.max(1) as f32) * 5.0)
+            let pill_w = ((rem_w - (visible_regular_count.max(1) as f32) * 6.0)
                 / visible_regular_count.max(1) as f32)
                 .clamp(124.0, 206.0);
 
             let tabs_area_r =
-                Rect::from_min_size(ui.max_rect.min, vec2(tabs_area_w, ui.max_rect.height()));
+                Rect::from_min_size(inner_strip.min, vec2(tabs_area_w, inner_strip.height()));
             let add_r = Rect::from_min_size(
-                vec2(tabs_area_r.max.x + 6.0, ui.max_rect.min.y),
-                vec2(add_w, ui.max_rect.height()),
+                vec2(tabs_area_r.max.x + 6.0, inner_strip.min.y),
+                vec2(add_w, inner_strip.height()),
             );
 
             let rename_store_id = Id::new("aether-top-grp-rename-state");
@@ -1536,7 +1549,89 @@ pub fn render_top_tab_strip(
                             commands: &mut Vec<AppCommand>,
                         ) -> bool {
                             let is_active = idx == state.active_tab_index;
-                            let pill_r = ui.allocate(vec2(pill_w, pill_h));
+                            let alloc_r = ui.allocate(vec2(pill_w, pill_h));
+                            let mut slide_dx = 0.0f32;
+                            let mut drop_scale = 1.0f32;
+                            if let Some(TopTabDrag(from_idx, ref dragged_id)) =
+                                ui.ctx.dragged::<TopTabDrag>()
+                                && from_idx != idx
+                            {
+                                let over = ui.ctx.drag_over::<TopTabDrag>(alloc_r);
+                                let dragged_is_pinned =
+                                    state.tabs.iter().any(|t| &t.id == dragged_id && t.pinned);
+                                let center_zone = Rect {
+                                    min: vec2(
+                                        alloc_r.min.x + alloc_r.width() * 0.25,
+                                        alloc_r.min.y,
+                                    ),
+                                    max: vec2(
+                                        alloc_r.max.x - alloc_r.width() * 0.25,
+                                        alloc_r.max.y,
+                                    ),
+                                };
+                                let in_center = !dragged_is_pinned
+                                    && over
+                                    && ui
+                                        .ctx
+                                        .input
+                                        .pointer
+                                        .is_some_and(|pt| center_zone.contains(pt));
+                                let shift_target = if over && !in_center {
+                                    if from_idx < idx { -6.0 } else { 6.0 }
+                                } else {
+                                    0.0
+                                };
+                                let scale_target = if in_center { 1.04 } else { 1.0 };
+                                let slide_id = Id::new(("top-tab-drag-slide", tab.id.as_str()));
+                                let mut slide_sp: rust_glass::animation::Spring =
+                                    ui.ctx.get(slide_id);
+                                if slide_sp.step_within(
+                                    shift_target,
+                                    ui.ctx.tuning(Tuning::SNAP),
+                                    ui.ctx.dt,
+                                    0.2,
+                                ) {
+                                    ui.ctx.request_repaint();
+                                }
+                                ui.ctx.set(slide_id, slide_sp);
+                                slide_dx = slide_sp.value;
+
+                                let sc_id = Id::new(("top-tab-drop-scale", tab.id.as_str()));
+                                drop_scale = ui.ctx.animate(sc_id, scale_target, Tuning::SNAP);
+                            }
+                            let rest_id = Id::new(("top-tab-rest-x", tab.id.as_str()));
+                            let mut rest_sp: rust_glass::animation::Spring = ui.ctx.get(rest_id);
+                            if !rest_sp.value.is_finite() || rest_sp.value <= 0.0 {
+                                rest_sp = rust_glass::animation::Spring::new(alloc_r.min.x);
+                            }
+                            if rest_sp.step_within(
+                                alloc_r.min.x + slide_dx,
+                                ui.ctx.tuning(Tuning::SNAP),
+                                ui.ctx.dt,
+                                0.3,
+                            ) {
+                                ui.ctx.request_repaint();
+                            }
+                            ui.ctx.set(rest_id, rest_sp);
+                            let anim_dx = (rest_sp.value - alloc_r.min.x).clamp(-48.0, 48.0);
+                            let grp_pop_t = tab
+                                .group_id
+                                .as_deref()
+                                .and_then(|gid| {
+                                    let grp_born: HashMap<String, f64> =
+                                        ui.ctx.get(Id::new("aether-top-grp-born-map"));
+                                    grp_born.get(gid).map(|t0| (ui.ctx.time - *t0) as f32)
+                                })
+                                .filter(|el| *el >= 0.0 && *el < 0.45)
+                                .map(|el| {
+                                    ui.ctx.request_repaint();
+                                    ((el / 0.45) * std::f32::consts::PI).sin()
+                                })
+                                .unwrap_or(0.0);
+                            let total_scale = drop_scale + 0.045 * grp_pop_t;
+                            let pill_r = alloc_r
+                                .translate(vec2(anim_dx, 0.0))
+                                .scale_from_center(total_scale, total_scale);
                             let close_r = Rect::from_center_size(
                                 vec2(pill_r.max.x - 12.0, pill_r.center().y),
                                 Vec2::splat(16.0),
@@ -2033,7 +2128,18 @@ pub fn render_top_tab_strip(
                                     &TextStyle::new(11.5).weight(Weight::Semibold).truncate(86.0),
                                 );
                                 let chip_w = (txt_l.size.x + 34.0).clamp(74.0, 126.0);
-                                let chip_r = ui.allocate(vec2(chip_w, pill_h));
+                                let alloc_chip_r = ui.allocate(vec2(chip_w, pill_h));
+                                let born_t = grp_born.get(&grp.id).copied().unwrap_or(-10.0);
+                                let pop_elapsed = (ui.ctx.time - born_t) as f32;
+                                let pop_anim = if (0.0..0.50).contains(&pop_elapsed) {
+                                    ui.ctx.request_repaint();
+                                    let p = pop_elapsed / 0.50;
+                                    Some((p, (p * std::f32::consts::PI).sin()))
+                                } else {
+                                    None
+                                };
+                                let chip_scale = pop_anim.map_or(1.0, |(_, s)| 1.0 + 0.09 * s);
+                                let chip_r = alloc_chip_r.scale_from_center(chip_scale, chip_scale);
                                 let chip_uid = Id::new(("top-grp-chip", grp.id.as_str()));
                                 let resp = ui.interact(chip_uid, chip_r, Sense::Click);
                                 if resp.hovered {
@@ -2055,6 +2161,14 @@ pub fn render_top_tab_strip(
                                 let chip_txt_col = ui.surface.text_color();
                                 {
                                     let mut p = ui.painter();
+                                    if let Some((prog, _)) = pop_anim {
+                                        p.stroke(
+                                            chip_r.expand(4.0 * prog),
+                                            Corner::Radius(9.0 + 4.0 * prog),
+                                            1.6,
+                                            grp_col.alpha(0.70 * (1.0 - prog)),
+                                        );
+                                    }
                                     p.fill(chip_r, Corner::Radius(9.0), chip_bg);
                                     p.stroke(chip_r, Corner::Radius(9.0), 1.0, chip_stroke);
                                     p.icon(

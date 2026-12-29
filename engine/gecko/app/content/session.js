@@ -1198,10 +1198,21 @@ window.addEventListener(
           const principal =
             (init.is_extension_popup && extPolicy?.extension?.principal) ||
             Services.scriptSecurityManager.getSystemPrincipal();
-          if (init.is_extension_popup && browser.fixupAndLoadURIString) {
-            browser.fixupAndLoadURIString(init.initial_url, {
-              triggeringPrincipal: principal,
-            });
+          if (init.is_extension_popup) {
+            try {
+              const uri = Services.io.newURI(init.initial_url);
+              browser.loadURI(uri, {
+                triggeringPrincipal: principal,
+              });
+            } catch (_loadErr) {
+              if (browser.fixupAndLoadURIString) {
+                browser.fixupAndLoadURIString(init.initial_url, {
+                  triggeringPrincipal: principal,
+                });
+              } else {
+                throw _loadErr;
+              }
+            }
           } else {
             const uri = Services.io.newURI(init.initial_url);
             browser.loadURI(uri, {

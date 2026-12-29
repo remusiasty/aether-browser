@@ -252,8 +252,15 @@ this.browserAction = class extends ExtensionAPIPersistent {
         extensionApi: this,
       }).api(),
       getUserSettings: () => ({}),
-      openPopup: async () => {
-        this.openResolvedPopup(tabTracker.activeTab);
+      openPopup: async (options = undefined) => {
+        const targetTab =
+          options?.windowId != null
+            ? windowTracker.getWindow(options.windowId, context)?.activeTab?.nativeTab ||
+              tabTracker.activeTab
+            : tabTracker.activeTab;
+        if (!this.openResolvedPopup(targetTab)) {
+          await this.triggerActionFromUser();
+        }
       },
     };
     return {

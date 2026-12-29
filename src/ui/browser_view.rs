@@ -632,8 +632,11 @@ pub fn render_webpage_context_menu(
 #[derive(Clone, Copy, Debug)]
 pub struct DevToolsLayout {
     pub page_rect: Rect,
+    pub bar_rect: Rect,
     pub dev_rect: Rect,
     pub target_page_rect: Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub target_bar_rect: Rect,
     pub target_dev_rect: Rect,
     pub splitter_rect: Rect,
     pub clip_rect: Rect,
@@ -655,6 +658,7 @@ pub fn compute_devtools_split(
 ) -> DevToolsLayout {
     let frac = ratio.clamp(0.18, 0.78);
     let gap = 6.0;
+    let bar_h = 42.0;
     let t = reveal_t.clamp(0.0, 1.0);
     if dock_right {
         let min_dev_w = 260.0f32.min((total.width() - 200.0).max(200.0));
@@ -663,17 +667,22 @@ pub fn compute_devtools_split(
         let target_page_w = (total.width() - full_dev_w - gap).max(160.0);
         let target_page_rect = Rect::from_min_size(total.min, vec2(target_page_w, total.height()));
         let target_right_x = total.min.x + target_page_w + gap;
+        let target_bar_rect =
+            Rect::from_min_size(vec2(target_right_x, total.min.y), vec2(full_dev_w, bar_h));
         let target_dev_rect = Rect::from_min_size(
-            vec2(target_right_x, total.min.y),
-            vec2(full_dev_w, total.height()),
+            vec2(target_right_x, total.min.y + bar_h + gap),
+            vec2(full_dev_w, (total.height() - bar_h - gap).max(120.0)),
         );
 
         let cur_span = (full_dev_w + gap) * t;
         let cur_page_w = (total.width() - cur_span).max(160.0);
         let page_rect = Rect::from_min_size(total.min, vec2(cur_page_w, total.height()));
         let right_x = total.min.x + cur_page_w + gap;
-        let dev_rect =
-            Rect::from_min_size(vec2(right_x, total.min.y), vec2(full_dev_w, total.height()));
+        let bar_rect = Rect::from_min_size(vec2(right_x, total.min.y), vec2(full_dev_w, bar_h));
+        let dev_rect = Rect::from_min_size(
+            vec2(right_x, total.min.y + bar_h + gap),
+            vec2(full_dev_w, (total.height() - bar_h - gap).max(120.0)),
+        );
         let splitter_rect = Rect::from_min_size(
             vec2(total.min.x + cur_page_w, total.min.y + 8.0),
             vec2(gap, (total.height() - 16.0).max(40.0)),
@@ -684,29 +693,38 @@ pub fn compute_devtools_split(
         };
         DevToolsLayout {
             page_rect,
+            bar_rect,
             dev_rect,
             target_page_rect,
+            target_bar_rect,
             target_dev_rect,
             splitter_rect,
             clip_rect: clamp_rect_to(clip_rect, total),
             reveal_t: t,
         }
     } else {
-        let full_dev_h = (total.height() * frac).clamp(180.0, (total.height() - 140.0).max(180.0));
+        let full_dev_h = (total.height() * frac).clamp(210.0, (total.height() - 140.0).max(210.0));
         let target_page_h = (total.height() - full_dev_h - gap).max(140.0);
         let target_page_rect = Rect::from_min_size(total.min, vec2(total.width(), target_page_h));
         let target_dev_top = total.min.y + target_page_h + gap;
-        let target_dev_rect = Rect::from_min_size(
+        let target_bar_rect = Rect::from_min_size(
             vec2(total.min.x, target_dev_top),
-            vec2(total.width(), full_dev_h),
+            vec2(total.width(), bar_h),
+        );
+        let target_dev_rect = Rect::from_min_size(
+            vec2(total.min.x, target_dev_top + bar_h + gap),
+            vec2(total.width(), (full_dev_h - bar_h - gap).max(120.0)),
         );
 
         let cur_span = (full_dev_h + gap) * t;
         let cur_page_h = (total.height() - cur_span).max(140.0);
         let page_rect = Rect::from_min_size(total.min, vec2(total.width(), cur_page_h));
         let dev_top = total.min.y + cur_page_h + gap;
-        let dev_rect =
-            Rect::from_min_size(vec2(total.min.x, dev_top), vec2(total.width(), full_dev_h));
+        let bar_rect = Rect::from_min_size(vec2(total.min.x, dev_top), vec2(total.width(), bar_h));
+        let dev_rect = Rect::from_min_size(
+            vec2(total.min.x, dev_top + bar_h + gap),
+            vec2(total.width(), (full_dev_h - bar_h - gap).max(120.0)),
+        );
         let splitter_rect = Rect::from_min_size(
             vec2(total.min.x + 8.0, total.min.y + cur_page_h),
             vec2((total.width() - 16.0).max(40.0), gap),
@@ -717,8 +735,10 @@ pub fn compute_devtools_split(
         };
         DevToolsLayout {
             page_rect,
+            bar_rect,
             dev_rect,
             target_page_rect,
+            target_bar_rect,
             target_dev_rect,
             splitter_rect,
             clip_rect: clamp_rect_to(clip_rect, total),
@@ -800,10 +820,14 @@ pub fn render_find_bar(
         shape.size(),
     );
     let presence = rust_glass::geometry::smoothstep(0.0, 0.30, t);
-    let mat = ctx.theme.regular.lerp(
+    let mut mat = ctx.theme.regular.lerp(
         &ctx.theme.thick,
         rust_glass::geometry::smoothstep(0.0, 1.0, t),
     );
+    mat.saturation = mat.saturation.min(0.84);
+    mat.light_spill = 0.0;
+    mat.dispersion = 0.0;
+    mat.shadow_tint = 0.0;
 
     let layer = ctx.layer(key, Order::Popup);
     if state.open {
@@ -1034,6 +1058,155 @@ pub fn render_devtools_pane(
     }
 
     let content_alpha = rust_glass::geometry::smoothstep(0.05, 0.30, t);
+    let visible_bar = clamp_rect_to(layout.bar_rect, clip_bounds);
+    if visible_bar.width() > 60.0 && visible_bar.height() > 24.0 {
+        const DEVTOOLS_TOOLS: [(&str, &str, Icon); 10] = [
+            ("inspector", "Elements", Icon::Layers),
+            ("webconsole", "Console", Icon::Command),
+            ("jsdebugger", "Debugger", Icon::Play),
+            ("netmonitor", "Network", Icon::Globe),
+            ("styleeditor", "Style Editor", Icon::Palette),
+            ("memory", "Memory", Icon::Flash),
+            ("storage", "Storage", Icon::Folder),
+            ("accessibility", "Accessibility", Icon::Eye),
+            ("application", "Application", Icon::Grid),
+            ("dom", "DOM", Icon::Sliders),
+        ];
+        let labels: [&str; 10] = [
+            DEVTOOLS_TOOLS[0].1,
+            DEVTOOLS_TOOLS[1].1,
+            DEVTOOLS_TOOLS[2].1,
+            DEVTOOLS_TOOLS[3].1,
+            DEVTOOLS_TOOLS[4].1,
+            DEVTOOLS_TOOLS[5].1,
+            DEVTOOLS_TOOLS[6].1,
+            DEVTOOLS_TOOLS[7].1,
+            DEVTOOLS_TOOLS[8].1,
+            DEVTOOLS_TOOLS[9].1,
+        ];
+        let icons: [Icon; 10] = [
+            DEVTOOLS_TOOLS[0].2,
+            DEVTOOLS_TOOLS[1].2,
+            DEVTOOLS_TOOLS[2].2,
+            DEVTOOLS_TOOLS[3].2,
+            DEVTOOLS_TOOLS[4].2,
+            DEVTOOLS_TOOLS[5].2,
+            DEVTOOLS_TOOLS[6].2,
+            DEVTOOLS_TOOLS[7].2,
+            DEVTOOLS_TOOLS[8].2,
+            DEVTOOLS_TOOLS[9].2,
+        ];
+        let mut tool_idx = DEVTOOLS_TOOLS
+            .iter()
+            .position(|(id, _, _)| *id == dev.tool_id)
+            .unwrap_or(0);
+        Panel::new(
+            "aether-devtools-glass-bar",
+            layout.bar_rect.snap(ctx.pixels_per_point),
+        )
+        .corner(Corner::Radius(14.0))
+        .padding(6.0)
+        .presence(content_alpha)
+        .order(Order::Bar)
+        .show(ctx, |ui| {
+            ui.clip = clip_bounds;
+            ui.opacity = content_alpha;
+            ui.enabled = dev.open;
+            let ctrl_h = (ui.max_rect.height()).clamp(24.0, 32.0);
+            ui.row_in_rect("devtools-bar-row", ui.max_rect, |ui| {
+                ui.spacing = 6.0;
+                let right_btns_w = ctrl_h * 2.0 + 12.0;
+                let tools_avail_w = (ui.available_width() - right_btns_w).max(80.0);
+                let min_tabs_w = 880.0f32;
+                let seg_w = tools_avail_w.max(min_tabs_w);
+                let tools_rect = Rect::from_min_size(
+                    vec2(ui.cursor.x, ui.max_rect.min.y),
+                    vec2(tools_avail_w, ui.max_rect.height()),
+                );
+                let _ = ui.allocate(vec2(tools_avail_w, ctrl_h));
+                let changed = if tools_avail_w < min_tabs_w {
+                    let mut changed = false;
+                    ui.in_rect("devtools-bar-scroll-wrap", tools_rect, |ui| {
+                        rust_glass::widgets::scroll::ScrollArea::horizontal()
+                            .id("aether-devtools-bar-scroll")
+                            .width(tools_avail_w)
+                            .height(ui.max_rect.height())
+                            .show(ui, |ui| {
+                                changed = ui
+                                    .add(
+                                        Segmented::new(&mut tool_idx, &labels)
+                                            .id(Id::new("aether-devtools-tool-seg"))
+                                            .icons(&icons)
+                                            .accent_selected(true)
+                                            .scale(0.86)
+                                            .width(seg_w),
+                                    )
+                                    .changed();
+                            });
+                    });
+                    changed
+                } else {
+                    let mut changed = false;
+                    ui.in_rect("devtools-bar-seg-wrap", tools_rect, |ui| {
+                        ui.row_in_rect("devtools-bar-seg-row", ui.max_rect, |ui| {
+                            changed = ui
+                                .add(
+                                    Segmented::new(&mut tool_idx, &labels)
+                                        .id(Id::new("aether-devtools-tool-seg"))
+                                        .icons(&icons)
+                                        .accent_selected(true)
+                                        .scale(0.86)
+                                        .width(seg_w),
+                                )
+                                .changed();
+                        });
+                    });
+                    changed
+                };
+                if changed {
+                    app_cmds.push(AppCommand::OpenDevTools {
+                        tool_id: DEVTOOLS_TOOLS[tool_idx].0.to_owned(),
+                        inspect_element: false,
+                    });
+                }
+
+                ui.spacer();
+                if ui
+                    .add(
+                        Button::icon_only(Icon::Sidebar)
+                            .corner(Corner::Radius(9.0))
+                            .small()
+                            .selected(dev.dock_right)
+                            .static_press(),
+                    )
+                    .on_hover_text(
+                        ui,
+                        if dev.dock_right {
+                            "Dock Bottom"
+                        } else {
+                            "Dock Right"
+                        },
+                    )
+                    .clicked
+                {
+                    app_cmds.push(AppCommand::ToggleDevToolsDock);
+                }
+                if ui
+                    .add(
+                        Button::icon_only(Icon::Close)
+                            .corner(Corner::Radius(9.0))
+                            .small()
+                            .static_press(),
+                    )
+                    .on_hover_text(ui, "Close DevTools (F12)")
+                    .clicked
+                {
+                    app_cmds.push(AppCommand::CloseDevTools);
+                }
+            });
+        });
+    }
+
     let dev_rect = layout.dev_rect.snap(ctx.pixels_per_point);
     let visible_dev = clamp_rect_to(dev_rect, clip_bounds);
 
@@ -1094,6 +1267,7 @@ pub struct ExtensionPopupOverlayProps<'a> {
     pub rect: Rect,
     pub session_id: &'a str,
     pub frame: Option<&'a mut PendingFrame>,
+    pub just_opened: bool,
 }
 
 /// Renders an interactive floating WebExtension popup window backed by an independent Gecko session.
@@ -1113,8 +1287,9 @@ pub fn render_extension_popup_overlay(
         max: vec2(props.rect.max.x - 1.0, props.rect.max.y - 1.0),
     };
 
-    // Click anywhere outside the popup card dismisses it cleanly.
-    if ctx.input.pressed
+    // Click anywhere outside the popup card dismisses it cleanly (ignoring the opening frame).
+    if !props.just_opened
+        && ctx.input.pressed
         && let Some(ptr) = ctx.input.pointer
         && !props.rect.contains(ptr)
     {
@@ -1531,22 +1706,26 @@ mod tests {
         let hidden = compute_devtools_split(total, false, 0.36, 0.0);
         assert_eq!(hidden.page_rect, total);
         assert!(hidden.clip_rect.height() <= 0.1);
-        assert!(hidden.dev_rect.min.y > total.max.y);
+        assert!(hidden.bar_rect.min.y > total.max.y);
 
-        // At t = 0.5 (sliding), dev body sits 6px below shrinking page with no duplicate bar.
+        // At t = 0.5 (sliding), Liquid Glass bar sits 6px below page and dev body 6px below bar.
         let mid = compute_devtools_split(total, false, 0.36, 0.5);
         assert!(mid.page_rect.height() < total.height());
         assert!(mid.page_rect.height() > mid.target_page_rect.height());
-        assert!((mid.dev_rect.min.y - mid.page_rect.max.y - 6.0).abs() < 0.01);
+        assert!((mid.bar_rect.min.y - mid.page_rect.max.y - 6.0).abs() < 0.01);
+        assert!((mid.dev_rect.min.y - mid.bar_rect.max.y - 6.0).abs() < 0.01);
 
         // At t = 1.0 (fully docked bottom & right), animated rects settle on target rects.
         let full_bottom = compute_devtools_split(total, false, 0.36, 1.0);
         assert_eq!(full_bottom.page_rect, full_bottom.target_page_rect);
+        assert_eq!(full_bottom.bar_rect, full_bottom.target_bar_rect);
         assert_eq!(full_bottom.dev_rect, full_bottom.target_dev_rect);
 
         let full_right = compute_devtools_split(total, true, 0.36, 1.0);
         assert_eq!(full_right.page_rect, full_right.target_page_rect);
+        assert_eq!(full_right.bar_rect, full_right.target_bar_rect);
         assert_eq!(full_right.dev_rect, full_right.target_dev_rect);
-        assert!((full_right.dev_rect.min.x - full_right.page_rect.max.x - 6.0).abs() < 0.01);
+        assert!((full_right.bar_rect.min.x - full_right.page_rect.max.x - 6.0).abs() < 0.01);
+        assert!((full_right.dev_rect.min.y - full_right.bar_rect.max.y - 6.0).abs() < 0.01);
     }
 }
