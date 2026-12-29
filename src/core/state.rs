@@ -56,7 +56,6 @@ pub struct DevToolsPaneState {
     pub open: bool,
     pub target_session_id: String,
     pub devtools_session_id: String,
-    pub tool_id: String,
     pub dock_right: bool,
     pub split_ratio: f32,
 }

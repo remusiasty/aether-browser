@@ -497,9 +497,12 @@ fn render_sidebar_main_menu_popup(
 ) -> bool {
     let id = Id::new("aether-sidebar-main-menu");
     let open = popup_shown(ctx, id);
-    popup_below(ctx, id, anchor, Corner::Radius(8.0), 226.0, |ui| {
-        ui.spacing = 2.0;
-        if ui.add(MenuItem::new("New Tab").icon(Icon::Plus)).clicked {
+    popup_below(ctx, id, anchor, Corner::Radius(8.0), 264.0, |ui| {
+        ui.spacing = 4.0;
+        if ui
+            .add(MenuItem::new("New Tab (Ctrl+T)").icon(Icon::Plus))
+            .clicked
+        {
             ui.ctx.set_popup(id, false);
             commands.push(AppCommand::NewTab {
                 url: None,
@@ -507,14 +510,14 @@ fn render_sidebar_main_menu_popup(
             });
         }
         if ui
-            .add(MenuItem::new("New Blank Tab").icon(Icon::File))
+            .add(MenuItem::new("New Blank Tab (Ctrl+N)").icon(Icon::File))
             .clicked
         {
             ui.ctx.set_popup(id, false);
             commands.push(AppCommand::NewBlankTab);
         }
         if ui
-            .add(MenuItem::new("New Private Tab").icon(Icon::Incognito))
+            .add(MenuItem::new("New Private Tab (Ctrl+Shift+P)").icon(Icon::Incognito))
             .clicked
         {
             ui.ctx.set_popup(id, false);
@@ -1075,9 +1078,14 @@ fn render_bottom_utility_bar(
             }
         } else if hovered {
             other_sec_interacted = true;
-            let _ = ui
-                .interact(Id::new(("nav-sec-tip", tips[idx])), *cell, Sense::Hover)
-                .on_hover_text(ui, tips[idx]);
+            if !ui.ctx.input.down {
+                rust_glass::widgets::popup::tooltip(
+                    ui.ctx,
+                    Id::new(("nav-sec-tip", tips[idx])),
+                    *cell,
+                    tips[idx],
+                );
+            }
         }
     }
 
@@ -1326,7 +1334,8 @@ fn render_workspace_strip(ui: &mut Ui, state: &AppState, output: &mut SidebarOut
             }
 
             let menu_id = btn.id.with("ctx");
-            context_menu(ui.ctx, &btn, 224.0, |ui| {
+            context_menu(ui.ctx, &btn, 252.0, |ui| {
+                ui.spacing = 4.0;
                 ui.caption(&format!("Workspace: {}", ws.name));
                 if ui
                     .add(MenuItem::new("Rename Workspace").icon(Icon::Pencil))

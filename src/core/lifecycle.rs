@@ -183,7 +183,7 @@ pub fn bootstrap_state_with_registry(
     if tabs.is_empty() || !restore_all {
         let initial_url = match config.browser.startup_behavior {
             StartupBehavior::OpenBlank => "about:blank".to_owned(),
-            _ => config.browser.homepage.clone(),
+            _ => config.browser.resolve_new_tab_url(),
         };
         let mut t = Tab::new(
             format!("tab-{}", Uuid::new_v4()),

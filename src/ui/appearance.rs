@@ -507,33 +507,56 @@ pub fn sync_theme_to_glass(
             rim: if dark { 0.08 } else { 0.10 },
             ..ctx.theme.regular
         };
-        ctx.theme.lens = Material {
-            refraction: 0.0,
-            outer_refraction: 0.0,
-            pinch: 0.0,
-            dispersion: 0.0,
-            across_dispersion: 0.0,
-            corner_dispersion: 0.0,
-            blur: 0.0,
-            dark_edge: 0.0,
-            edge_sides: 0.0,
-            light_spill: 0.0,
-            inner_glow: 0.0,
-            inner_shadow: 0.0,
-            rim: 0.08,
-            rim_base: 0.5,
-            shadow_tint: 0.0,
-            ..Material::LENS
+        let blob_lens = if g.low_end_mode || g.reduced_transparency {
+            Material {
+                refraction: 0.0,
+                outer_refraction: 0.0,
+                pinch: 0.0,
+                dispersion: 0.0,
+                across_dispersion: 0.0,
+                corner_dispersion: 0.0,
+                blur: 0.0,
+                dark_edge: 0.0,
+                edge_sides: 0.0,
+                light_spill: 0.0,
+                inner_glow: 0.0,
+                inner_shadow: 0.0,
+                rim: 0.08,
+                rim_base: 0.5,
+                shadow_tint: 0.0,
+                ..Material::LENS
+            }
+        } else {
+            Material {
+                refraction: 16.0,
+                depth: 12.0,
+                outer_refraction: 2.2,
+                outer_depth: 3.5,
+                dispersion: 0.0,
+                across_dispersion: 0.0,
+                corner_dispersion: 0.0,
+                blur: 0.8,
+                dark_edge: 0.0,
+                edge_sides: 0.0,
+                rim: if dark { 0.68 } else { 0.82 },
+                rim_base: 0.34,
+                light_spill: 0.0,
+                inner_glow: 0.12,
+                inner_shadow: 0.0,
+                shadow_tint: 0.0,
+                ..Material::LENS
+            }
         };
+        ctx.theme.lens = blob_lens;
         ctx.theme.blob = ctx.theme.lens;
         ctx.theme.blob_labels = ctx.theme.lens;
         return;
     }
 
-    if !effective.uses_blurred_wallpaper() || g.reduced_transparency || g.low_end_mode {
+    if g.reduced_transparency || g.low_end_mode {
         ctx.theme.reduce_transparency = true;
         ctx.theme.glass_tint = 0.94;
-        // Zero optical rim refraction/dispersion/vibrance across every surface when Glass is off.
+        // Zero optical rim refraction/dispersion/vibrance across every surface when low-end/reduced-transparency is active.
         ctx.theme.regular = Material {
             refraction: 0.0,
             depth: 0.0,
@@ -587,6 +610,56 @@ pub fn sync_theme_to_glass(
             rim_base: 0.5,
             light_spill: 0.0,
             inner_glow: 0.0,
+            inner_shadow: 0.0,
+            shadow_tint: 0.0,
+            ..Material::LENS
+        };
+        ctx.theme.blob = ctx.theme.lens;
+        ctx.theme.blob_labels = ctx.theme.lens;
+        return;
+    }
+
+    if !effective.uses_blurred_wallpaper() {
+        // Non-blurred Dark/Light matte themes keep cards flat with zero rainbow glint while
+        // preserving optical blob refraction on all slider/toggle/segmented thumbs when low-end is off.
+        ctx.theme.reduce_transparency = false;
+        ctx.theme.glass_tint = 0.96;
+        ctx.theme.regular = Material {
+            refraction: 0.0,
+            depth: 0.0,
+            outer_refraction: 0.0,
+            outer_depth: 0.0,
+            pinch: 0.0,
+            dispersion: 0.0,
+            across_dispersion: 0.0,
+            corner_dispersion: 0.0,
+            blur: 0.0,
+            dark_edge: 0.0,
+            edge_sides: 0.0,
+            rim: if dark { 0.08 } else { 0.10 },
+            rim_base: 0.5,
+            light_spill: 0.0,
+            inner_glow: 0.0,
+            inner_shadow: 0.0,
+            ..Material::REGULAR
+        };
+        ctx.theme.thick = ctx.theme.regular;
+        ctx.theme.clear = ctx.theme.regular;
+        ctx.theme.lens = Material {
+            refraction: 16.0,
+            depth: 12.0,
+            outer_refraction: 2.2,
+            outer_depth: 3.5,
+            dispersion: 0.0,
+            across_dispersion: 0.0,
+            corner_dispersion: 0.0,
+            blur: 0.8,
+            dark_edge: 0.0,
+            edge_sides: 0.0,
+            rim: if dark { 0.68 } else { 0.82 },
+            rim_base: 0.34,
+            light_spill: 0.0,
+            inner_glow: 0.12,
             inner_shadow: 0.0,
             shadow_tint: 0.0,
             ..Material::LENS
@@ -659,6 +732,24 @@ pub fn sync_theme_to_glass(
         shadow: 0.14 + opacity * 0.12,
         ..Material::THICK
     };
+    ctx.theme.clear = ctx.theme.regular;
+    ctx.theme.lens = Material {
+        refraction: 14.0 + edge_refract * 20.0,
+        depth: 12.0 + edge_refract * 12.0,
+        outer_refraction: 2.2 + edge_refract * 1.8,
+        outer_depth: 3.5,
+        dispersion: if specular_refraction {
+            0.06 + edge_refract * 0.14
+        } else {
+            0.0
+        },
+        blur: 0.6 + frosted * 2.4,
+        rim: (0.72 + edge_refract * 0.28).clamp(0.5, 1.0),
+        rim_base: 0.34,
+        ..Material::LENS
+    };
+    ctx.theme.blob = ctx.theme.lens;
+    ctx.theme.blob_labels = ctx.theme.lens;
 }
 
 fn wallpaper_cache_file() -> PathBuf {

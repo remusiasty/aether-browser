@@ -1355,12 +1355,235 @@ function ensureDevToolsRegistered(darkMode) {
       const { DevToolsServer } = devtoolsRequireFn("devtools/server/devtools-server");
       DevToolsServer.init();
       DevToolsServer.registerAllActors();
+      patchDevToolsPopups(devtoolsRequireFn);
     } catch (e) {
       sendEvent({ event: "engine_error", message: `DevTools init error: ${e}` });
     }
   }
   try {
     Services.prefs.setStringPref("devtools.theme", darkMode === false ? "light" : "dark");
+  } catch (e) {}
+}
+
+function patchDevToolsPopups(requireFn) {
+  try {
+    const { HTMLTooltip } = requireFn(
+      "devtools/client/shared/widgets/tooltip/HTMLTooltip"
+    );
+    if (HTMLTooltip?.prototype && !HTMLTooltip.prototype.__aetherPatched) {
+      HTMLTooltip.prototype.__aetherPatched = true;
+      HTMLTooltip.prototype._isXULPopupAvailable = function () {
+        return false;
+      };
+    }
+  } catch (e) {}
+
+  try {
+    const Menu = requireFn("devtools/client/framework/menu");
+    const DevToolsUtils = requireFn("devtools/shared/DevToolsUtils");
+    if (Menu?.prototype && !Menu.prototype.__aetherPatched) {
+      Menu.prototype.__aetherPatched = true;
+      const closeActiveHtmlMenu = (doc) => {
+        try {
+          const win = doc?.defaultView;
+          const topDoc = win ? DevToolsUtils.getTopWindow(win)?.document : doc;
+          const active = topDoc?.querySelector?.('[data-aether-devtools-menu="true"]');
+          if (active && typeof active.__aetherClose === "function") {
+            active.__aetherClose();
+          } else if (active) {
+            active.remove();
+          }
+        } catch (e) {}
+      };
+      Menu.prototype.hide = function (doc) {
+        closeActiveHtmlMenu(doc);
+      };
+      Menu.prototype.popup = function (screenX, screenY, doc) {
+        this.hide(doc);
+        const win = doc?.defaultView;
+        if (!win) {
+          return;
+        }
+        const topWin = DevToolsUtils.getTopWindow(win) || win;
+        const scale = (win.devicePixelRatio || 1) / (topWin.devicePixelRatio || 1);
+        const sx = Number(screenX || 0) * scale - Number(topWin.mozInnerScreenX || 0);
+        const sy = Number(screenY || 0) * scale - Number(topWin.mozInnerScreenY || 0);
+        const topDoc = topWin.document;
+        if (!topDoc?.documentElement) {
+          return;
+        }
+
+        const isLight = Services.prefs.getStringPref("devtools.theme", "dark") === "light";
+        const bg = isLight ? "#ffffff" : "#1d222d";
+        const fg = isLight ? "#181d27" : "#e5e9f2";
+        const muted = isLight ? "#64748b" : "#94a3b8";
+        const border = isLight ? "rgba(15,23,42,0.16)" : "rgba(255,255,255,0.16)";
+        const hoverBg = isLight ? "rgba(37,99,235,0.12)" : "rgba(96,165,250,0.22)";
+        const sepCol = isLight ? "rgba(15,23,42,0.10)" : "rgba(255,255,255,0.10)";
+
+        const HTML_NS = "http://www.w3.org/1999/xhtml";
+        const overlay = topDoc.createElementNS(HTML_NS, "div");
+        overlay.setAttribute("data-aether-devtools-menu", "true");
+        overlay.setAttribute("menu-api", "true");
+        if (this.id) {
+          overlay.id = this.id;
+        }
+        overlay.style.cssText =
+          "position:fixed;inset:0;z-index:2147483647;background:transparent;pointer-events:auto;";
+
+        const ac = new topWin.AbortController();
+        const { signal } = ac;
+        let closed = false;
+        const doClose = () => {
+          if (closed) {
+            return;
+          }
+          closed = true;
+          ac.abort();
+          overlay.remove();
+          try {
+            this.emit("close");
+          } catch (e) {}
+        };
+        overlay.__aetherClose = doClose;
+
+        const buildPanel = (menuObj, leftPx, topPx, isSub) => {
+          const panel = topDoc.createElementNS(HTML_NS, "div");
+          panel.style.cssText =
+            `position:fixed;left:${Math.round(leftPx)}px;top:${Math.round(topPx)}px;` +
+            `min-width:184px;max-width:320px;max-height:calc(100vh - 16px);overflow-y:auto;` +
+            `padding:4px;border-radius:8px;background:${bg};color:${fg};` +
+            `border:1px solid ${border};box-shadow:0 8px 24px rgba(0,0,0,0.34);` +
+            "font:12px/1.35 system-ui,-apple-system,sans-serif;user-select:none;";
+          panel.addEventListener("mousedown", (ev) => ev.stopPropagation(), { signal });
+          let activeSubPanel = null;
+
+          for (const item of menuObj.menuitems || []) {
+            if (!item.visible) {
+              continue;
+            }
+            if (item.type === "separator") {
+              const sep = topDoc.createElementNS(HTML_NS, "div");
+              sep.style.cssText = `height:1px;margin:4px 6px;background:${sepCol};`;
+              panel.appendChild(sep);
+              continue;
+            }
+            const row = topDoc.createElementNS(HTML_NS, "div");
+            row.style.cssText =
+              "display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:5px;" +
+              `cursor:${item.disabled ? "default" : "pointer"};` +
+              `opacity:${item.disabled ? "0.45" : "1"};`;
+            const mark = topDoc.createElementNS(HTML_NS, "span");
+            mark.style.cssText = "width:14px;text-align:center;flex:0 0 14px;font-size:11px;";
+            if (item.checked) {
+              mark.textContent = item.type === "radio" ? "●" : "✓";
+            }
+            const label = topDoc.createElementNS(HTML_NS, "span");
+            label.style.cssText = "flex:1 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+            label.textContent = String(item.label || "");
+            if (!label.textContent && item.l10nID && topDoc.l10n?.formatMessages) {
+              topDoc.l10n
+                .formatMessages([{ id: item.l10nID }])
+                .then((msgs) => {
+                  const m = msgs?.[0];
+                  const attr = m?.attributes?.find?.((a) => a.name === "label")?.value;
+                  const txt = attr || m?.value || item.l10nID;
+                  if (txt && !label.textContent) {
+                    label.textContent = txt;
+                  }
+                })
+                .catch(() => {});
+            }
+            row.appendChild(mark);
+            row.appendChild(label);
+            if (item.accelerator || item.submenu) {
+              const right = topDoc.createElementNS(HTML_NS, "span");
+              right.style.cssText = `margin-left:14px;font-size:11px;color:${muted};flex:0 0 auto;`;
+              right.textContent = item.submenu ? "▸" : String(item.accelerator || "");
+              row.appendChild(right);
+            }
+            row.addEventListener(
+              "mouseenter",
+              () => {
+                if (!item.disabled) {
+                  row.style.background = hoverBg;
+                  try {
+                    item.hover();
+                  } catch (e) {}
+                }
+                if (activeSubPanel) {
+                  activeSubPanel.remove();
+                  activeSubPanel = null;
+                }
+                if (item.submenu && !item.disabled) {
+                  const r = row.getBoundingClientRect();
+                  activeSubPanel = buildPanel(item.submenu, r.right + 2, r.top, true);
+                  overlay.appendChild(activeSubPanel);
+                }
+              },
+              { signal }
+            );
+            row.addEventListener(
+              "mouseleave",
+              () => {
+                row.style.background = "transparent";
+              },
+              { signal }
+            );
+            row.addEventListener(
+              "click",
+              (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (item.disabled || item.submenu) {
+                  return;
+                }
+                doClose();
+                try {
+                  item.click();
+                } catch (e) {}
+              },
+              { signal }
+            );
+            panel.appendChild(row);
+          }
+
+          topWin.requestAnimationFrame(() => {
+            try {
+              const r = panel.getBoundingClientRect();
+              const vw = Math.max(200, topWin.innerWidth || 800);
+              const vh = Math.max(160, topWin.innerHeight || 600);
+              const nx = Math.max(6, Math.min(r.left, vw - r.width - 8));
+              const ny = Math.max(6, Math.min(r.top, vh - r.height - 8));
+              panel.style.left = `${Math.round(nx)}px`;
+              panel.style.top = `${Math.round(ny)}px`;
+              if (isSub && nx < leftPx - 4) {
+                panel.style.left = `${Math.max(6, Math.round(leftPx - r.width - 190))}px`;
+              }
+            } catch (e) {}
+          });
+          return panel;
+        };
+
+        overlay.appendChild(buildPanel(this, sx, sy, false));
+        overlay.addEventListener("mousedown", () => doClose(), { signal });
+        topWin.addEventListener(
+          "keydown",
+          (ev) => {
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              doClose();
+            }
+          },
+          { capture: true, signal }
+        );
+        win.addEventListener("unload", doClose, { signal });
+        topDoc.documentElement.appendChild(overlay);
+        try {
+          this.emit("open");
+        } catch (e) {}
+      };
+    }
   } catch (e) {}
 }
 
@@ -1603,6 +1826,23 @@ const extensionOpenUrlObserver = {
   },
 };
 
+const extensionCloseTabObserver = {
+  observe(_subject, topic, data) {
+    if (topic !== "aether-extension-close-tab") {
+      return;
+    }
+    try {
+      const payload = JSON.parse(data);
+      if (payload.session_id) {
+        sendEvent({
+          event: "extension_close_tab",
+          session_id: String(payload.session_id),
+        });
+      }
+    } catch (e) {}
+  },
+};
+
 const addonEventListener = {
   onInstalled() {
     emitExtensionsList();
@@ -1725,6 +1965,7 @@ window.addEventListener(
       Services.obs.addObserver(adblockObserver, "http-on-modify-request");
       publishAdblockSharedData();
       Services.obs.addObserver(extensionOpenUrlObserver, "aether-extension-open-url");
+      Services.obs.addObserver(extensionCloseTabObserver, "aether-extension-close-tab");
       Services.obs.addObserver(extensionPopupObserver, "aether-extension-open-popup");
       Services.obs.addObserver(permissionPromptObserver, "aether-permission-prompt");
       Services.obs.addObserver(clipboardObserver, "aether-clipboard-set");
@@ -1810,6 +2051,7 @@ window.addEventListener("unload", () => {
     Services.obs.removeObserver(commandObserver, "aether-gecko-command");
     Services.obs.removeObserver(adblockObserver, "http-on-modify-request");
     Services.obs.removeObserver(extensionOpenUrlObserver, "aether-extension-open-url");
+    Services.obs.removeObserver(extensionCloseTabObserver, "aether-extension-close-tab");
     Services.obs.removeObserver(extensionPopupObserver, "aether-extension-open-popup");
     Services.obs.removeObserver(permissionPromptObserver, "aether-permission-prompt");
     Services.obs.removeObserver(clipboardObserver, "aether-clipboard-set");

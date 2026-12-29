@@ -39,7 +39,7 @@ this.windows = class extends ExtensionAPIPersistent {
         },
 
         async getCurrent(getInfo) {
-          const win = context.currentWindow || windowTracker.topWindow;
+          const win = windowTracker.getCurrentWindow(context);
           if (!win) {
             return null;
           }

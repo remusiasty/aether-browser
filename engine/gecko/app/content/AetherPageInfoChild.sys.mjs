@@ -61,7 +61,8 @@ export class AetherPageInfoChild extends JSWindowActorChild {
       event.type === "DOMLinkAdded" ||
       event.type === "DOMLinkChanged" ||
       event.type === "DOMContentLoaded" ||
-      event.type === "pageshow"
+      event.type === "pageshow" ||
+      event.type === "load"
     ) {
       this.#ensureIconObserver();
       this.#reportIcon();
@@ -74,13 +75,13 @@ export class AetherPageInfoChild extends JSWindowActorChild {
         return;
       }
       const doc = this.document;
-      const head = doc?.head;
+      const root = doc?.head || doc?.documentElement;
       const MO = doc?.defaultView?.MutationObserver;
-      if (!head || !MO) {
+      if (!root || !MO) {
         return;
       }
       this.#iconObserver = new MO(() => this.#reportIcon());
-      this.#iconObserver.observe(head, {
+      this.#iconObserver.observe(root, {
         childList: true,
         subtree: true,
         attributes: true,
@@ -97,6 +98,10 @@ export class AetherPageInfoChild extends JSWindowActorChild {
           docShell.doCommand(String(message.data || ""));
         }
       } catch (e) {}
+    } else if (message.name === "Aether:RequestIcon") {
+      this.#sentKey = "";
+      this.#ensureIconObserver();
+      this.#reportIcon();
     } else if (message.name === "Aether:GetInspectTarget") {
       return this.#lastContextDomRef || null;
     }
@@ -200,7 +205,7 @@ export class AetherPageInfoChild extends JSWindowActorChild {
       };
       const links = Array.from(
         doc.querySelectorAll(
-          'link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]'
+          'link[rel~="icon" i], link[rel~="shortcut" i][rel~="icon" i], link[rel~="apple-touch-icon" i]'
         )
       );
       // Prefer PNG/ICO before SVG/touch icons, while still keeping SVG fallback for modern sites like GitHub.

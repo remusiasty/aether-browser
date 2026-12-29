@@ -222,10 +222,24 @@ pub fn close_tab(
     let next_active = if tabs.is_empty() {
         0
     } else if idx == active_index {
+        // Prefer unpinned tabs in the same workspace ordered by MRU so closing a normal tab
+        // never jumps unexpectedly onto a pinned app tab when regular tabs remain.
         tabs.iter()
             .enumerate()
-            .filter(|(_, t)| t.workspace_id == removed.workspace_id)
+            .filter(|(_, t)| t.workspace_id == removed.workspace_id && !t.pinned)
             .max_by_key(|(_, t)| t.last_active_at)
+            .or_else(|| {
+                tabs.iter()
+                    .enumerate()
+                    .filter(|(_, t)| !t.pinned)
+                    .max_by_key(|(_, t)| t.last_active_at)
+            })
+            .or_else(|| {
+                tabs.iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.workspace_id == removed.workspace_id)
+                    .max_by_key(|(_, t)| t.last_active_at)
+            })
             .or_else(|| {
                 tabs.iter()
                     .enumerate()
@@ -322,6 +336,9 @@ mod tests {
     fn closing_active_tab_selects_most_recently_used_tab_in_workspace() -> Result<(), &'static str>
     {
         let now = std::time::Instant::now();
+        let mut pin = mk_tab("pin", true);
+        // Even if pinned tab was activated most recently, closing an unpinned tab avoids pinned.
+        pin.last_active_at = now + std::time::Duration::from_secs(10);
         let mut a = mk_tab("a", false);
         a.last_active_at = now - std::time::Duration::from_secs(30);
         let mut b = mk_tab("b", false);
@@ -330,10 +347,10 @@ mod tests {
         c.last_active_at = now;
         let mut d = mk_tab("d", false);
         d.last_active_at = now - std::time::Duration::from_secs(20);
-        let mut tabs = vec![a, b, c, d];
+        let mut tabs = vec![pin, a, b, c, d];
         let mut closed = Vec::new();
-        // Active is 'c' (idx 2); closing 'c' must jump back to 'b' (idx 1, most recently used), not neighbor 'd'.
-        let (_, next_active) = close_tab(&mut tabs, &mut closed, 2, "c").ok_or("closes c")?;
+        // Active is 'c' (idx 3); closing 'c' must jump back to unpinned 'b' (idx 2, MRU), not 'pin' or 'd'.
+        let (_, next_active) = close_tab(&mut tabs, &mut closed, 3, "c").ok_or("closes c")?;
         assert_eq!(tabs[next_active].id, "b");
         Ok(())
     }

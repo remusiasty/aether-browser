@@ -378,6 +378,7 @@ window.addEventListener(
     );
 
     let lastFaviconKey = "";
+    let lastFaviconOrigin = "";
     const pushFaviconPng = async (rawData) => {
       let candidates = [];
       try {
@@ -393,8 +394,47 @@ window.addEventListener(
       if (!key || key === lastFaviconKey) {
         return;
       }
-      const fetchIconBytes = (iconUrl) =>
-        new Promise((resolve, reject) => {
+      const decodeDataUri = (dataUri) => {
+        const comma = dataUri.indexOf(",");
+        if (comma < 0) return null;
+        const meta = dataUri.slice(5, comma).toLowerCase();
+        const body = dataUri.slice(comma + 1);
+        const mime = meta.split(";")[0] || "";
+        if (meta.includes(";base64")) {
+          const bin = atob(body.replace(/\s+/g, ""));
+          const u8 = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i) & 0xff;
+          return { bytes: u8, mime };
+        }
+        const rawText = decodeURIComponent(body);
+        const enc = new TextEncoder().encode(rawText);
+        return { bytes: enc, mime };
+      };
+      const fetchIconBytes = async (iconUrl) => {
+        if (iconUrl.startsWith("data:")) {
+          const d = decodeDataUri(iconUrl);
+          if (d && d.bytes.length > 0) return d;
+          throw new Error("Invalid data favicon URI");
+        }
+        if (iconUrl.startsWith("http://") || iconUrl.startsWith("https://")) {
+          try {
+            const res = await fetch(iconUrl, {
+              redirect: "follow",
+              credentials: "include",
+              cache: "force-cache",
+            });
+            if (res.ok) {
+              const ab = await res.arrayBuffer();
+              if (ab && ab.byteLength > 0 && ab.byteLength <= 512 * 1024) {
+                return {
+                  bytes: new Uint8Array(ab),
+                  mime: String(res.headers.get("content-type") || ""),
+                };
+              }
+            }
+          } catch (_e) {}
+        }
+        return await new Promise((resolve, reject) => {
           NetUtil.asyncFetch(
             {
               uri: iconUrl,
@@ -406,15 +446,38 @@ window.addEventListener(
                 return;
               }
               try {
-                const rawStr = NetUtil.readInputStreamToString(
-                  inputStream,
-                  Math.min(inputStream.available(), 512 * 1024)
+                const bis = Cc["@mozilla.org/binaryinputstream;1"].createInstance(
+                  Ci.nsIBinaryInputStream
                 );
-                const u8 = new Uint8Array(rawStr.length);
-                for (let i = 0; i < rawStr.length; i++) {
-                  u8[i] = rawStr.charCodeAt(i) & 0xff;
+                bis.setInputStream(inputStream);
+                const chunks = [];
+                let total = 0;
+                while (total < 512 * 1024) {
+                  let avail = 0;
+                  try {
+                    avail = inputStream.available();
+                  } catch (_e) {
+                    avail = 0;
+                  }
+                  if (avail <= 0) break;
+                  const take = Math.min(avail, 65536, 512 * 1024 - total);
+                  const part = bis.readByteArray(take);
+                  if (!part || part.length === 0) break;
+                  const chunk = Uint8Array.from(part);
+                  chunks.push(chunk);
+                  total += chunk.length;
                 }
-                resolve(u8);
+                if (total === 0) {
+                  reject(new Error("Empty favicon stream"));
+                  return;
+                }
+                const merged = new Uint8Array(total);
+                let off = 0;
+                for (const c of chunks) {
+                  merged.set(c, off);
+                  off += c.length;
+                }
+                resolve({ bytes: merged, mime: "" });
               } catch (err) {
                 reject(err);
               } finally {
@@ -425,12 +488,92 @@ window.addEventListener(
             }
           );
         });
+      };
 
-      const decodeDrawable = async (bytes, iconUrl) => {
-        const isSvg =
+      const sniffMime = (bytes, iconUrl, headerMime) => {
+        if (
+          bytes.length >= 4 &&
+          bytes[0] === 0x89 &&
+          bytes[1] === 0x50 &&
+          bytes[2] === 0x4e &&
+          bytes[3] === 0x47
+        ) {
+          return { mime: "image/png", rustNative: true, isSvg: false };
+        }
+        if (
+          bytes.length >= 4 &&
+          bytes[0] === 0x00 &&
+          bytes[1] === 0x00 &&
+          (bytes[2] === 0x01 || bytes[2] === 0x02) &&
+          bytes[3] === 0x00
+        ) {
+          return { mime: "image/x-icon", rustNative: true, isSvg: false };
+        }
+        if (
+          bytes.length >= 3 &&
+          bytes[0] === 0xff &&
+          bytes[1] === 0xd8 &&
+          bytes[2] === 0xff
+        ) {
+          return { mime: "image/jpeg", rustNative: true, isSvg: false };
+        }
+        if (
+          bytes.length >= 12 &&
+          bytes[0] === 0x52 &&
+          bytes[1] === 0x49 &&
+          bytes[2] === 0x46 &&
+          bytes[3] === 0x46 &&
+          bytes[8] === 0x57 &&
+          bytes[9] === 0x45 &&
+          bytes[10] === 0x42 &&
+          bytes[11] === 0x50
+        ) {
+          return { mime: "image/webp", rustNative: true, isSvg: false };
+        }
+        if (
+          bytes.length >= 4 &&
+          bytes[0] === 0x47 &&
+          bytes[1] === 0x49 &&
+          bytes[2] === 0x46 &&
+          bytes[3] === 0x38
+        ) {
+          return { mime: "image/gif", rustNative: false, isSvg: false };
+        }
+        if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+          return { mime: "image/bmp", rustNative: false, isSvg: false };
+        }
+        let prefix = "";
+        try {
+          prefix = new TextDecoder("utf-8", { fatal: false })
+            .decode(bytes.subarray(0, Math.min(bytes.length, 256)))
+            .trimStart()
+            .toLowerCase();
+        } catch (_e) {}
+        if (
+          prefix.startsWith("<!doctype") ||
+          prefix.startsWith("<html") ||
+          prefix.startsWith("<head") ||
+          prefix.startsWith("{")
+        ) {
+          return { mime: "text/html", rustNative: false, isSvg: false };
+        }
+        if (
+          prefix.includes("<svg") ||
+          headerMime.toLowerCase().includes("svg") ||
           iconUrl.toLowerCase().includes(".svg") ||
-          iconUrl.startsWith("data:image/svg+xml");
-        const blob = new Blob([bytes], isSvg ? { type: "image/svg+xml" } : {});
+          iconUrl.startsWith("data:image/svg+xml")
+        ) {
+          return { mime: "image/svg+xml", rustNative: false, isSvg: true };
+        }
+        return {
+          mime: headerMime.split(";")[0].trim() || "image/png",
+          rustNative: false,
+          isSvg: false,
+        };
+      };
+
+      const decodeDrawable = async (bytes, mime, isSvg) => {
+        const blob = new Blob([bytes], mime ? { type: mime } : {});
         if (!isSvg) {
           try {
             return await createImageBitmap(blob);
@@ -450,29 +593,50 @@ window.addEventListener(
         }
       };
 
+      const encodeBase64 = (u8) => {
+        let bin = "";
+        for (let i = 0; i < u8.length; i++) {
+          bin += String.fromCharCode(u8[i]);
+        }
+        return btoa(bin);
+      };
+
       for (const iconUrl of candidates) {
         try {
-          const bytes = await fetchIconBytes(iconUrl);
+          const { bytes, mime: headerMime } = await fetchIconBytes(iconUrl);
           if (!bytes || bytes.length === 0) {
             continue;
           }
-          const drawable = await decodeDrawable(bytes, iconUrl);
-          const canvas = new OffscreenCanvas(32, 32);
-          const ctx2d = canvas.getContext("2d");
-          ctx2d.clearRect(0, 0, 32, 32);
-          ctx2d.drawImage(drawable, 0, 0, 32, 32);
-          drawable.close?.();
-          const pngBlob = await canvas.convertToBlob({ type: "image/png" });
-          const outBytes = new Uint8Array(await pngBlob.arrayBuffer());
-          let bin = "";
-          for (let i = 0; i < outBytes.length; i++) {
-            bin += String.fromCharCode(outBytes[i]);
+          const info = sniffMime(bytes, iconUrl, headerMime);
+          if (info.mime === "text/html") {
+            continue;
+          }
+          let outBytes = null;
+          try {
+            const drawable = await decodeDrawable(bytes, info.mime, info.isSvg);
+            const canvas = new OffscreenCanvas(32, 32);
+            const ctx2d = canvas.getContext("2d");
+            ctx2d.clearRect(0, 0, 32, 32);
+            ctx2d.drawImage(drawable, 0, 0, 32, 32);
+            drawable.close?.();
+            const pngBlob = await canvas.convertToBlob({ type: "image/png" });
+            const arr = new Uint8Array(await pngBlob.arrayBuffer());
+            if (arr.length > 0) {
+              outBytes = arr;
+            }
+          } catch (_e) {}
+
+          if (!outBytes && info.rustNative) {
+            outBytes = bytes;
+          }
+          if (!outBytes || outBytes.length === 0) {
+            continue;
           }
           lastFaviconKey = key;
           sendEvent(aetherHost, {
             event: "favicon_changed",
             session_id: sessionId,
-            png_base64: btoa(bin),
+            png_base64: encodeBase64(outBytes),
           });
           return;
         } catch (_e) {}
@@ -616,6 +780,13 @@ window.addEventListener(
         if (!webProgress.isTopLevel || !location) {
           return;
         }
+        if (location.schemeIs("http") || location.schemeIs("https")) {
+          const nextOrigin = String(location.prePath || "");
+          if (nextOrigin && nextOrigin !== lastFaviconOrigin) {
+            lastFaviconOrigin = nextOrigin;
+            lastFaviconKey = "";
+          }
+        }
         sendEvent(aetherHost, {
           event: "hover_url_changed",
           session_id: sessionId,
@@ -647,8 +818,24 @@ window.addEventListener(
         }
         if (isStop) {
           emitTitle();
-          if (browser.currentURI?.spec) {
-            emitSecurityDetails(browser.currentURI.spec);
+          const curUri = browser.currentURI;
+          if (curUri?.spec) {
+            emitSecurityDetails(curUri.spec);
+            if ((curUri.schemeIs("http") || curUri.schemeIs("https")) && !lastFaviconKey) {
+              try {
+                const actor =
+                  browser.browsingContext?.currentWindowGlobal?.getActor("AetherPageInfo");
+                actor?.sendAsyncMessage("Aether:RequestIcon");
+              } catch (_e) {}
+              const fallbackOrigin = String(curUri.prePath || "");
+              if (fallbackOrigin) {
+                setTimeout(() => {
+                  if (!lastFaviconKey && browser.currentURI?.prePath === fallbackOrigin) {
+                    pushFaviconPng([`${fallbackOrigin}/favicon.ico`]);
+                  }
+                }, 260);
+              }
+            }
           }
         }
         if (isStop && status !== 0 && request) {

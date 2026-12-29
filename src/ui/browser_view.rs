@@ -348,6 +348,9 @@ pub fn render_browser_viewport(
                 ),
             }
         };
+        let card_w = (props.rect.width() - 32.0).clamp(280.0, 540.0);
+        let card_h = 248.0f32.min((props.rect.height() - 24.0).max(160.0));
+        let card_r = Rect::from_center_size(props.rect.center(), vec2(card_w, card_h));
         if is_crashed || is_load_err {
             let dark = ui.ctx.theme.dark;
             let card_bg = if dark {
@@ -355,55 +358,55 @@ pub fn render_browser_viewport(
             } else {
                 Color::rgba(0.97, 0.98, 0.995, 0.96)
             };
-            let card_w = props.rect.width().clamp(280.0, 520.0);
-            let card_r = Rect::from_center_size(props.rect.center(), vec2(card_w, 210.0));
             ui.painter().fill(card_r, Corner::Radius(16.0), card_bg);
             ui.painter()
                 .stroke(card_r, Corner::Radius(16.0), 1.0, Color::RED.alpha(0.45));
         }
-        ui.heading(headline);
-        ui.space(6.0);
-        if let Some(u) = props.page_url
-            && !u.is_empty()
-            && actionable
-        {
-            ui.caption(u);
-            ui.space(4.0);
-        }
-        ui.secondary(&detail);
-        if actionable {
-            ui.space(12.0);
-            ui.horizontal(|ui| {
-                ui.spacing = 8.0;
-                if let Some(sid) = props.session_id
-                    && ui
+        ui.in_rect("gecko-status-card-inner", card_r.shrink(24.0), |ui| {
+            ui.clip = card_r;
+            ui.spacer();
+            ui.heading(headline);
+            ui.space(6.0);
+            if let Some(u) = props.page_url
+                && !u.is_empty()
+                && actionable
+            {
+                ui.caption(u);
+                ui.space(4.0);
+            }
+            ui.secondary(&detail);
+            if actionable {
+                ui.space(14.0);
+                ui.horizontal(|ui| {
+                    ui.spacing = 8.0;
+                    if let Some(sid) = props.session_id
+                        && ui
+                            .add(
+                                Button::new("Reload Page")
+                                    .icon(Icon::RotateCw)
+                                    .prominent()
+                                    .static_press(),
+                            )
+                            .clicked
+                    {
+                        app_cmds.push(AppCommand::ReloadTabById {
+                            tab_id: sid.to_owned(),
+                        });
+                    }
+                    if ui
                         .add(
-                            Button::new("Reload Page")
-                                .icon(Icon::RotateCw)
-                                .prominent()
+                            Button::new("Go to Start Page")
+                                .icon(Icon::Window)
                                 .static_press(),
                         )
                         .clicked
-                {
-                    app_cmds.push(AppCommand::ReloadTabById {
-                        tab_id: sid.to_owned(),
-                    });
-                }
-                if ui
-                    .add(
-                        Button::new("Go to Start Page")
-                            .icon(Icon::Window)
-                            .static_press(),
-                    )
-                    .clicked
-                {
-                    app_cmds.push(AppCommand::NavigateActive {
-                        input: "aether://home".to_owned(),
-                    });
-                }
-            });
-        }
-        ui.spacer();
+                    {
+                        app_cmds.push(AppCommand::GoHome);
+                    }
+                });
+            }
+            ui.spacer();
+        });
     }
 
     // Input forwarding (only when interactive and NEVER through overlapping sidebar / popups / pills).
@@ -629,7 +632,6 @@ pub fn render_webpage_context_menu(
 #[derive(Clone, Copy, Debug)]
 pub struct DevToolsLayout {
     pub page_rect: Rect,
-    pub header_rect: Rect,
     pub dev_rect: Rect,
     pub target_page_rect: Rect,
     pub target_dev_rect: Rect,
@@ -644,7 +646,7 @@ fn clamp_rect_to(r: Rect, bounds: Rect) -> Rect {
     Rect { min, max }
 }
 
-/// Computes animated page, header, and DevTools rectangles inside `total` using sidebar-style reveal `reveal_t`.
+/// Computes animated page and DevTools rectangles inside `total` using sidebar-style reveal `reveal_t`.
 pub fn compute_devtools_split(
     total: Rect,
     dock_right: bool,
@@ -652,9 +654,7 @@ pub fn compute_devtools_split(
     reveal_t: f32,
 ) -> DevToolsLayout {
     let frac = ratio.clamp(0.18, 0.78);
-    let header_h = 44.0;
-    let gap = 10.0;
-    let inner_gap = 8.0;
+    let gap = 6.0;
     let t = reveal_t.clamp(0.0, 1.0);
     if dock_right {
         let min_dev_w = 260.0f32.min((total.width() - 200.0).max(200.0));
@@ -663,25 +663,20 @@ pub fn compute_devtools_split(
         let target_page_w = (total.width() - full_dev_w - gap).max(160.0);
         let target_page_rect = Rect::from_min_size(total.min, vec2(target_page_w, total.height()));
         let target_right_x = total.min.x + target_page_w + gap;
-        let target_dev_body_h = (total.height() - header_h - inner_gap).max(120.0);
         let target_dev_rect = Rect::from_min_size(
-            vec2(target_right_x, total.min.y + header_h + inner_gap),
-            vec2(full_dev_w, target_dev_body_h),
+            vec2(target_right_x, total.min.y),
+            vec2(full_dev_w, total.height()),
         );
 
         let cur_span = (full_dev_w + gap) * t;
         let cur_page_w = (total.width() - cur_span).max(160.0);
         let page_rect = Rect::from_min_size(total.min, vec2(cur_page_w, total.height()));
         let right_x = total.min.x + cur_page_w + gap;
-        let header_rect =
-            Rect::from_min_size(vec2(right_x, total.min.y), vec2(full_dev_w, header_h));
-        let dev_rect = Rect::from_min_size(
-            vec2(right_x, total.min.y + header_h + inner_gap),
-            vec2(full_dev_w, target_dev_body_h),
-        );
+        let dev_rect =
+            Rect::from_min_size(vec2(right_x, total.min.y), vec2(full_dev_w, total.height()));
         let splitter_rect = Rect::from_min_size(
-            vec2(total.min.x + cur_page_w, total.min.y + 12.0),
-            vec2(gap, (total.height() - 24.0).max(40.0)),
+            vec2(total.min.x + cur_page_w, total.min.y + 8.0),
+            vec2(gap, (total.height() - 16.0).max(40.0)),
         );
         let clip_rect = Rect {
             min: vec2((total.min.x + cur_page_w).max(total.min.x), total.min.y),
@@ -689,7 +684,6 @@ pub fn compute_devtools_split(
         };
         DevToolsLayout {
             page_rect,
-            header_rect,
             dev_rect,
             target_page_rect,
             target_dev_rect,
@@ -702,25 +696,20 @@ pub fn compute_devtools_split(
         let target_page_h = (total.height() - full_dev_h - gap).max(140.0);
         let target_page_rect = Rect::from_min_size(total.min, vec2(total.width(), target_page_h));
         let target_dev_top = total.min.y + target_page_h + gap;
-        let target_dev_body_h = (full_dev_h - header_h - inner_gap).max(120.0);
         let target_dev_rect = Rect::from_min_size(
-            vec2(total.min.x, target_dev_top + header_h + inner_gap),
-            vec2(total.width(), target_dev_body_h),
+            vec2(total.min.x, target_dev_top),
+            vec2(total.width(), full_dev_h),
         );
 
         let cur_span = (full_dev_h + gap) * t;
         let cur_page_h = (total.height() - cur_span).max(140.0);
         let page_rect = Rect::from_min_size(total.min, vec2(total.width(), cur_page_h));
         let dev_top = total.min.y + cur_page_h + gap;
-        let header_rect =
-            Rect::from_min_size(vec2(total.min.x, dev_top), vec2(total.width(), header_h));
-        let dev_rect = Rect::from_min_size(
-            vec2(total.min.x, dev_top + header_h + inner_gap),
-            vec2(total.width(), target_dev_body_h),
-        );
+        let dev_rect =
+            Rect::from_min_size(vec2(total.min.x, dev_top), vec2(total.width(), full_dev_h));
         let splitter_rect = Rect::from_min_size(
-            vec2(total.min.x + 12.0, total.min.y + cur_page_h),
-            vec2((total.width() - 24.0).max(40.0), gap),
+            vec2(total.min.x + 8.0, total.min.y + cur_page_h),
+            vec2((total.width() - 16.0).max(40.0), gap),
         );
         let clip_rect = Rect {
             min: vec2(total.min.x, (total.min.y + cur_page_h).max(total.min.y)),
@@ -728,7 +717,6 @@ pub fn compute_devtools_split(
         };
         DevToolsLayout {
             page_rect,
-            header_rect,
             dev_rect,
             target_page_rect,
             target_dev_rect,
@@ -1006,12 +994,23 @@ pub fn render_devtools_pane(
             Sense::Drag,
         );
         let dragging = split_resp.held && !split_resp.released && ctx.input.down;
+        if split_resp.double_clicked || split_resp.secondary_clicked {
+            app_cmds.push(AppCommand::ToggleDevToolsDock);
+        }
         if split_resp.hovered || dragging {
             ctx.cursor = if dev.dock_right {
                 rust_glass::context::Cursor::ResizeHorizontal
             } else {
                 rust_glass::context::Cursor::ResizeVertical
             };
+            if split_resp.hovered && !dragging && !ctx.input.down {
+                rust_glass::widgets::popup::tooltip(
+                    ctx,
+                    split_id.with("tip"),
+                    split_resp.rect,
+                    "Drag to resize • Double-click to dock Bottom / Right",
+                );
+            }
             let pill_size = if dev.dock_right {
                 vec2(3.0, 48.0)
             } else {
@@ -1034,115 +1033,9 @@ pub fn render_devtools_pane(
         }
     }
 
-    let presence = rust_glass::geometry::smoothstep(0.0, 0.25, t);
     let content_alpha = rust_glass::geometry::smoothstep(0.05, 0.30, t);
-    let header_rect = layout.header_rect.snap(ctx.pixels_per_point);
     let dev_rect = layout.dev_rect.snap(ctx.pixels_per_point);
-    let visible_header = clamp_rect_to(header_rect, clip_bounds);
     let visible_dev = clamp_rect_to(dev_rect, clip_bounds);
-
-    if visible_header.width() > 2.0 && visible_header.height() > 2.0 {
-        let header_id = Id::new("aether-devtools-header");
-        let header_layer = ctx.layer(header_id, Order::Bar);
-        if dev.open {
-            ctx.interact(
-                header_id.with("block"),
-                visible_header,
-                clip_bounds,
-                header_layer,
-                Sense::Hover,
-            );
-        }
-        let header_corner = Corner::Radius(15.0);
-        let mut glass = Glass::new(header_rect, header_corner, ctx.theme.thick).presence(presence);
-        let backdrop = ctx.prepare_glass(header_id, &mut glass, false);
-        if ctx.theme.reduce_transparency {
-            let (fill, stroke) = if backdrop.darkness > 0.5 {
-                (
-                    Color::rgba(0.085, 0.095, 0.125, 0.96 * presence),
-                    Color::white(0.14 * presence),
-                )
-            } else {
-                (
-                    Color::rgba(0.985, 0.99, 0.998, 0.96 * presence),
-                    Color::gray(0.80).alpha(presence),
-                )
-            };
-            let mut p = ctx.painter(header_layer, clip_bounds);
-            p.fill(header_rect, header_corner, fill);
-            p.stroke(header_rect, header_corner, 1.0, stroke);
-        } else {
-            ctx.painter(header_layer, clip_bounds).glass(&glass);
-        }
-
-        let inner_clip = clamp_rect_to(header_rect.shrink(1.0), clip_bounds);
-        if inner_clip.width() > 8.0 && inner_clip.height() > 8.0 {
-            let mask = ctx.painter(header_layer, clip_bounds).add_mask(
-                inner_clip,
-                Corner::Radius(14.0),
-                false,
-                rust_glass::paint::Feather::default(),
-            );
-            let mut ui = Ui::new(
-                ctx,
-                header_layer,
-                header_id.with("ui"),
-                header_rect.shrink(7.0),
-            );
-            ui.clip = inner_clip;
-            ui.mask = mask;
-            ui.opacity = content_alpha;
-            ui.surface = backdrop.surface();
-            let compact = header_rect.width() < 460.0;
-            ui.spacing = if compact { 4.0 } else { 6.0 };
-            ui.enabled = dev.open;
-            ui.container_shape(header_rect, header_corner);
-
-            ui.horizontal(|ui| {
-                ui.spacing = if compact { 4.0 } else { 6.0 };
-                let dbg_label = if compact { "Debug" } else { "Debugger" };
-                for (tool_id, label) in [
-                    ("inspector", "Elements"),
-                    ("webconsole", "Console"),
-                    ("netmonitor", "Network"),
-                    ("jsdebugger", dbg_label),
-                ] {
-                    if ui
-                        .add(
-                            Button::new(label)
-                                .small()
-                                .selected(dev.tool_id == tool_id)
-                                .static_press(),
-                        )
-                        .clicked
-                        && dev.open
-                    {
-                        app_cmds.push(AppCommand::OpenDevTools {
-                            tool_id: tool_id.to_owned(),
-                            inspect_element: false,
-                        });
-                    }
-                }
-                ui.spacer();
-                let dock_lbl = match (dev.dock_right, compact) {
-                    (true, true) => "Bottom",
-                    (true, false) => "Dock Bottom",
-                    (false, true) => "Side",
-                    (false, false) => "Dock Right",
-                };
-                if ui.add(Button::new(dock_lbl).small().static_press()).clicked && dev.open {
-                    app_cmds.push(AppCommand::ToggleDevToolsDock);
-                }
-                if ui
-                    .add(Button::icon_only(Icon::Close).small().static_press())
-                    .clicked
-                    && dev.open
-                {
-                    app_cmds.push(AppCommand::CloseDevTools);
-                }
-            });
-        }
-    }
 
     let img = dev_frame.map(|f| {
         image_cache.sync_pending_frame(
@@ -1638,15 +1531,13 @@ mod tests {
         let hidden = compute_devtools_split(total, false, 0.36, 0.0);
         assert_eq!(hidden.page_rect, total);
         assert!(hidden.clip_rect.height() <= 0.1);
-        assert!(hidden.header_rect.min.y > total.max.y);
+        assert!(hidden.dev_rect.min.y > total.max.y);
 
-        // At t = 0.5 (sliding), header sits 10px below shrinking page and 8px above dev body.
+        // At t = 0.5 (sliding), dev body sits 6px below shrinking page with no duplicate bar.
         let mid = compute_devtools_split(total, false, 0.36, 0.5);
         assert!(mid.page_rect.height() < total.height());
         assert!(mid.page_rect.height() > mid.target_page_rect.height());
-        assert!((mid.header_rect.min.y - mid.page_rect.max.y - 10.0).abs() < 0.01);
-        assert!((mid.dev_rect.min.y - mid.header_rect.max.y - 8.0).abs() < 0.01);
-        assert!((mid.header_rect.height() - 44.0).abs() < 0.01);
+        assert!((mid.dev_rect.min.y - mid.page_rect.max.y - 6.0).abs() < 0.01);
 
         // At t = 1.0 (fully docked bottom & right), animated rects settle on target rects.
         let full_bottom = compute_devtools_split(total, false, 0.36, 1.0);
@@ -1656,7 +1547,6 @@ mod tests {
         let full_right = compute_devtools_split(total, true, 0.36, 1.0);
         assert_eq!(full_right.page_rect, full_right.target_page_rect);
         assert_eq!(full_right.dev_rect, full_right.target_dev_rect);
-        assert!((full_right.header_rect.min.x - full_right.page_rect.max.x - 10.0).abs() < 0.01);
-        assert!((full_right.dev_rect.min.y - full_right.header_rect.max.y - 8.0).abs() < 0.01);
+        assert!((full_right.dev_rect.min.x - full_right.page_rect.max.x - 6.0).abs() < 0.01);
     }
 }

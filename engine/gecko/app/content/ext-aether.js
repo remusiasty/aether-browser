@@ -26,17 +26,33 @@ const aetherActiveState = {
   topWindow: null,
 };
 
+const aetherFaviconUrls = new WeakMap();
+
 const aetherActiveObserver = {
-  observe(subject, topic) {
+  observe(subject, topic, data) {
     if (topic === "aether-window-active" && subject && !subject.isAetherExtensionPopup) {
       aetherActiveState.topWindow = subject;
     } else if (topic === "aether-window-closed" && aetherActiveState.topWindow === subject) {
       aetherActiveState.topWindow = null;
+    } else if (topic === "aether-favicon-url" && subject && data) {
+      try {
+        const parsed = JSON.parse(String(data));
+        if (Array.isArray(parsed) && parsed[0]) {
+          aetherFaviconUrls.set(subject, String(parsed[0]));
+        } else if (typeof data === "string" && data) {
+          aetherFaviconUrls.set(subject, data);
+        }
+      } catch (_e) {
+        if (typeof data === "string" && data) {
+          aetherFaviconUrls.set(subject, data);
+        }
+      }
     }
   },
 };
 Services.obs.addObserver(aetherActiveObserver, "aether-window-active");
 Services.obs.addObserver(aetherActiveObserver, "aether-window-closed");
+Services.obs.addObserver(aetherActiveObserver, "aether-favicon-url");
 
 let windowTracker;
 
@@ -119,6 +135,21 @@ class WindowTracker extends WindowTrackerBase {
       }
     }
     return null;
+  }
+
+  getTopWindow(context) {
+    if (context && !context.privateBrowsingAllowed) {
+      return this.topNonPBWindow;
+    }
+    return this.topWindow;
+  }
+
+  getCurrentWindow(context) {
+    const cur = context?.currentWindow;
+    if (cur && this.isBrowserWindow(cur)) {
+      return cur;
+    }
+    return this.getTopWindow(context);
   }
 
   isBrowserWindow(window) {
@@ -237,7 +268,7 @@ Object.assign(global, { tabTracker, windowTracker });
 
 class Tab extends TabBase {
   get _favIconUrl() {
-    return undefined;
+    return aetherFaviconUrls.get(this.browser);
   }
   get attention() {
     return false;
@@ -347,6 +378,15 @@ class TabContext extends EventEmitter {
 }
 
 class Window extends WindowBase {
+  isCurrentFor(context) {
+    if (
+      context?.currentWindow &&
+      windowTracker.isBrowserWindow(context.currentWindow)
+    ) {
+      return this.window === context.currentWindow;
+    }
+    return this.isLastFocused;
+  }
   get type() {
     return "normal";
   }

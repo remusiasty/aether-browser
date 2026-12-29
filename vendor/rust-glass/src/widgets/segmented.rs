@@ -333,8 +333,7 @@ impl Widget for Segmented<'_> {
             base_text_c.fade(disabled_fade)
         };
         let quiet_c = ui.surface.secondary_color().fade(0.78 * disabled_fade);
-        let flat_mode = ui.ctx.theme.reduce_transparency
-            || (ui.ctx.theme.regular.refraction <= 0.05 && ui.ctx.theme.lens.refraction <= 0.05);
+        let flat_mode = ui.ctx.theme.reduce_transparency || ui.ctx.theme.lens.refraction <= 0.05;
         let mut glass = thumb_glass(ui.ctx, thumb, &f, knob, k);
         glass.material.tint = None;
         glass.material.blur = 0.0;
@@ -348,13 +347,17 @@ impl Widget for Segmented<'_> {
             glass.material.rim = 0.08 * disabled_fade;
             glass.material.shadow *= 0.25 * disabled_fade;
         } else {
-            glass.material.refraction *= 0.83;
-            glass.material.depth *= 0.70;
-            glass.material.dispersion = 0.01 * lift;
-            glass.material.rim = 1.0 * disabled_fade;
+            glass.material.refraction *= 0.88;
+            glass.material.depth *= 0.75;
+            glass.material.dispersion = if ui.ctx.theme.lens.dispersion > 0.01 {
+                0.015 * lift
+            } else {
+                0.0
+            };
+            glass.material.rim = (0.75 + 0.25 * lift) * disabled_fade;
             glass.material.edge_sides = 0.0;
             glass.material.dark_edge *= 0.115;
-            glass.material.inner_glow *= 2.7;
+            glass.material.inner_glow *= 2.4;
             glass.material.inner_shadow = 0.09 * lift;
             glass.material.shadow *= lerp(0.17, 0.54, lift);
             glass.material.shadow_radius *= 1.0 + 0.84 * lift;
@@ -371,6 +374,7 @@ impl Widget for Segmented<'_> {
         } else {
             ui.surface.darkness()
         };
+        let rest_fade = if flat_mode { 1.0 } else { 0.52 };
         let clear = lerp(0.68 * (1.0 - dark), 0.92, ui.ctx.theme.tint_amount());
 
         let draw_cell_content = |p: &mut crate::paint::Painter,
@@ -419,7 +423,11 @@ impl Widget for Segmented<'_> {
                 draw_cell_content(p, *c, i, texts[i].0.as_ref(), quiet_c, quiet_c, 1.0);
             }
         });
-        p.fill(thumb, Corner::Capsule, knob.fade(lerp(1.0, clear, lift)));
+        p.fill(
+            thumb,
+            Corner::Capsule,
+            knob.fade(lerp(rest_fade, clear, lift)),
+        );
         let inside = p.add_mask(thumb, Corner::Capsule, false, Feather::default());
         p.with_mask(inside, |p| {
             for (i, c) in cells.iter().enumerate() {

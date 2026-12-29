@@ -374,6 +374,9 @@ pub enum EngineEvent {
         url: String,
         active: bool,
     },
+    ExtensionCloseTab {
+        session_id: SessionId,
+    },
     ExtensionPopupOpen {
         extension_id: String,
         title: String,
@@ -427,6 +430,9 @@ pub enum EngineEvent {
         total: i32,
         found: bool,
         wrapped: bool,
+    },
+    DevToolsClosed {
+        session_id: SessionId,
     },
     ContextMenuRequested {
         session_id: SessionId,

@@ -195,7 +195,7 @@ impl<'a> SettingsRow<'a> {
     /// large text sizes.
     pub fn show(self, ui: &mut Ui, trailing: impl FnOnce(&mut Ui)) {
         const HEAD: f32 = 40.0;
-        let id = ui.next_id();
+        let id = ui.make_id(self.title);
         let w = ui.available_width();
         let st = TextStyle::new(ui.ctx.theme.body_size);
         let lead = if self.icon.is_some() { 40.0 } else { 0.0 };

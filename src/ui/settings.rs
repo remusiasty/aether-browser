@@ -574,7 +574,7 @@ pub fn render_internal_settings_page(
 
                     if (active_cat == CAT_ABOUT || active_cat == CAT_ALL)
                         && (!searching
-                            || "about version 0.1.1b-dev 0.1.1a-dev 0.1.1-fix 0.1.1 0.1.0 remusiasty github masterkpg rust-glass update release branch channel dev beta stable main changelog"
+                            || "about version 0.1.1c-dev 0.1.1b-dev 0.1.1a-dev 0.1.1-fix 0.1.1 0.1.0 remusiasty github masterkpg rust-glass update release branch channel dev beta stable main changelog"
                                 .contains(&q)
                             || q.contains("about")
                             || q.contains("ver")
@@ -951,7 +951,11 @@ fn render_appearance_section(
                     GpuQualityMode::Low.label(),
                 ];
                 if ui
-                    .add(Segmented::new(&mut q_idx, &labels).width(340.0))
+                    .add(
+                        Segmented::new(&mut q_idx, &labels)
+                            .id(Id::new("aether-set-gpu-quality-seg"))
+                            .width(340.0),
+                    )
                     .changed()
                 {
                     let chosen = GpuQualityMode::ALL[q_idx];
@@ -1046,6 +1050,7 @@ fn render_sidebar_section(
                             &mut sec_idx,
                             &["Tabs", "Bookmarks", "History", "Downloads", "Panels"],
                         )
+                        .id(Id::new("aether-set-default-sb-sec-seg"))
                         .width(420.0),
                     )
                     .changed()
@@ -1597,6 +1602,7 @@ fn render_privacy_section(
                             &mut cookie_idx,
                             &["Allow All", "Block 3rd-Party", "Block All"],
                         )
+                        .id(Id::new("aether-set-cookie-policy-seg"))
                         .width(340.0),
                     )
                     .changed()
@@ -1807,7 +1813,7 @@ fn render_privacy_section(
 fn render_search_downloads_section(
     ui: &mut Ui,
     props: &SettingsPageProps<'_>,
-    homepage_input: &mut String,
+    _homepage_input: &mut String,
     alias_prefix_input: &mut String,
     alias_name_input: &mut String,
     alias_url_input: &mut String,
@@ -1835,7 +1841,11 @@ fn render_search_downloads_section(
             .position(|(name, _)| *name == browser.search_engine_name)
             .unwrap_or(0);
         if ui
-            .add(Segmented::new(&mut search_idx, &labels).width(ui.available_width().min(620.0)))
+            .add(
+                Segmented::new(&mut search_idx, &labels)
+                    .id(Id::new("aether-set-search-engine-seg"))
+                    .width(ui.available_width().min(620.0)),
+            )
             .changed()
         {
             let mut next = browser.clone();
@@ -1850,7 +1860,10 @@ fn render_search_downloads_section(
             .icon(Icon::Search, Color::rgb(0.28, 0.56, 0.96))
             .show(ui, |ui| {
                 let mut ac = browser.search_autocomplete_enabled;
-                if ui.add(Toggle::new(&mut ac)).changed() {
+                if ui
+                    .add(Toggle::new(&mut ac).id(Id::new("aether-set-ac-tgl")))
+                    .changed()
+                {
                     let mut next = browser.clone();
                     next.search_autocomplete_enabled = ac;
                     output
@@ -1859,7 +1872,7 @@ fn render_search_downloads_section(
                 }
             });
 
-        SettingsRow::new("New Tab & Blank Tab destination")
+        SettingsRow::new("New Tab & Blank Tab (Ctrl+N) destination")
             .icon(Icon::Tabs, Color::rgb(0.28, 0.56, 0.96))
             .show(ui, |ui| {
                 let mut nt_idx = match browser.new_tab_behavior {
@@ -1890,55 +1903,6 @@ fn render_search_downloads_section(
                 }
             });
 
-        ui.horizontal(|ui| {
-            let focus_mem = Id::new("aether-homepage-focused");
-            let was_focused = ui.ctx.get::<bool>(focus_mem);
-            let field_w = (ui.available_width() - 320.0).max(180.0);
-            let r = ui.add(
-                TextEdit::new(homepage_input)
-                    .hint("Homepage URL…")
-                    .icon(Icon::Home)
-                    .width(field_w),
-            );
-            let enter_hit = (r.focused || was_focused) && ui.ctx.input.take_key(Key::Enter);
-            ui.ctx.set(focus_mem, r.focused);
-            if (enter_hit
-                || ui
-                    .add(Button::new("Save Home").small().static_press())
-                    .clicked)
-                && !homepage_input.trim().is_empty()
-            {
-                let mut next = browser.clone();
-                next.homepage = homepage_input.trim().to_owned();
-                output
-                    .commands
-                    .push(AppCommand::UpdateBrowserSettings(next));
-            }
-            for (hp, label) in [
-                ("aether://home", "Aether Home"),
-                ("https://duckduckgo.com/", "DuckDuckGo"),
-                ("https://www.bing.com/", "Bing"),
-                ("about:blank", "Blank"),
-            ] {
-                if ui
-                    .add(
-                        Button::new(label)
-                            .small()
-                            .selected(browser.homepage == hp)
-                            .static_press(),
-                    )
-                    .clicked
-                {
-                    let mut next = browser.clone();
-                    next.homepage = hp.to_owned();
-                    *homepage_input = hp.to_owned();
-                    output
-                        .commands
-                        .push(AppCommand::UpdateBrowserSettings(next));
-                }
-            }
-        });
-
         SettingsRow::new("Startup behavior")
             .icon(Icon::Window, Color::rgb(0.32, 0.56, 0.96))
             .show(ui, |ui| {
@@ -1951,9 +1915,10 @@ fn render_search_downloads_section(
                     .add(
                         Segmented::new(
                             &mut startup_idx,
-                            &["Restore Session", "Homepage", "Blank Page"],
+                            &["Restore Session", "New Tab Destination", "Blank Page"],
                         )
-                        .width(340.0),
+                        .id(Id::new("aether-set-startup-seg"))
+                        .width(380.0),
                     )
                     .changed()
                 {
@@ -2434,7 +2399,10 @@ fn render_extensions_section(
                         .commands
                         .push(AppCommand::UninstallExtension { id: ext.id.clone() });
                 }
-                if ui.add(Toggle::new(&mut en)).changed() {
+                if ui
+                    .add(Toggle::new(&mut en).id(Id::new(("aether-ext-tgl", ext.id.as_str()))))
+                    .changed()
+                {
                     output.commands.push(AppCommand::SetExtensionEnabled {
                         id: ext.id.clone(),
                         enabled: en,
@@ -2490,6 +2458,7 @@ fn render_flags_section(
                 if ui
                     .add(
                         Segmented::new(&mut idx, &[default_label, "Enabled", "Disabled"])
+                            .id(Id::new(("aether-flag-seg", spec.key)))
                             .width(290.0),
                     )
                     .changed()
@@ -2579,7 +2548,13 @@ fn render_flags_section(
                 ui.spacer();
                 if pref.pref_type == "bool" {
                     let mut val = pref.value_json.trim() == "true";
-                    if ui.add(Toggle::new(&mut val)).changed() {
+                    if ui
+                        .add(
+                            Toggle::new(&mut val)
+                                .id(Id::new(("aether-pref-tgl", pref.name.as_str()))),
+                        )
+                        .changed()
+                    {
                         output.commands.push(AppCommand::SetGeckoPref {
                             name: pref.name.clone(),
                             pref_type: "bool".to_owned(),
@@ -2804,7 +2779,13 @@ fn droplet_slider(
             ui.caption(display_val);
         });
         let w = ui.available_width();
-        changed = ui.add(Slider::new(value, range).width(w)).changed();
+        changed = ui
+            .add(
+                Slider::new(value, range)
+                    .id(Id::new(("aether-set-slider", label)))
+                    .width(w),
+            )
+            .changed();
     });
     changed
 }
@@ -2949,6 +2930,7 @@ fn render_about_section(
                 if ui
                     .add(
                         Segmented::new(&mut chan_idx, &["Dev", "Beta", "Stable (main)"])
+                            .id(Id::new("aether-set-update-chan-seg"))
                             .width(300.0),
                     )
                     .changed()

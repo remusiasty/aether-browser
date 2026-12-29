@@ -8,6 +8,87 @@ function sendEvent(aetherHost, payload) {
   aetherHost.sendEvent(JSON.stringify(payload));
 }
 
+function mapDomKey(key) {
+  switch (key) {
+    case "enter":
+      return { key: "Enter", code: "Enter", keyCode: KeyboardEvent.DOM_VK_RETURN };
+    case "backspace":
+      return { key: "Backspace", code: "Backspace", keyCode: KeyboardEvent.DOM_VK_BACK_SPACE };
+    case "tab":
+      return { key: "Tab", code: "Tab", keyCode: KeyboardEvent.DOM_VK_TAB };
+    case "escape":
+      return { key: "Escape", code: "Escape", keyCode: KeyboardEvent.DOM_VK_ESCAPE };
+    case "left":
+      return { key: "ArrowLeft", code: "ArrowLeft", keyCode: KeyboardEvent.DOM_VK_LEFT };
+    case "right":
+      return { key: "ArrowRight", code: "ArrowRight", keyCode: KeyboardEvent.DOM_VK_RIGHT };
+    case "up":
+      return { key: "ArrowUp", code: "ArrowUp", keyCode: KeyboardEvent.DOM_VK_UP };
+    case "down":
+      return { key: "ArrowDown", code: "ArrowDown", keyCode: KeyboardEvent.DOM_VK_DOWN };
+    case "delete":
+      return { key: "Delete", code: "Delete", keyCode: KeyboardEvent.DOM_VK_DELETE };
+    case "home":
+      return { key: "Home", code: "Home", keyCode: KeyboardEvent.DOM_VK_HOME };
+    case "end":
+      return { key: "End", code: "End", keyCode: KeyboardEvent.DOM_VK_END };
+    case "pageup":
+      return { key: "PageUp", code: "PageUp", keyCode: KeyboardEvent.DOM_VK_PAGE_UP };
+    case "pagedown":
+      return { key: "PageDown", code: "PageDown", keyCode: KeyboardEvent.DOM_VK_PAGE_DOWN };
+    case "space":
+      return { key: " ", code: "Space", keyCode: KeyboardEvent.DOM_VK_SPACE };
+    default: {
+      if (key && /^F\d{1,2}$/i.test(key)) {
+        const num = parseInt(key.slice(1), 10);
+        const fCode =
+          KeyboardEvent[`DOM_VK_F${num}`] ||
+          (num >= 1 && num <= 24 ? 111 + num : 0);
+        const up = `F${num}`;
+        return { key: up, code: up, keyCode: fCode };
+      }
+      if (key && key.length === 1) {
+        const upper = key.toUpperCase();
+        const codeChar = upper.charCodeAt(0);
+        if (codeChar >= 65 && codeChar <= 90) {
+          return { key, code: `Key${upper}`, keyCode: codeChar };
+        }
+        if (codeChar >= 48 && codeChar <= 57) {
+          return { key, code: `Digit${upper}`, keyCode: codeChar };
+        }
+        const punct = {
+          "-": ["Minus", 189],
+          "_": ["Minus", 189],
+          "=": ["Equal", 187],
+          "+": ["Equal", 187],
+          "[": ["BracketLeft", 219],
+          "{": ["BracketLeft", 219],
+          "]": ["BracketRight", 221],
+          "}": ["BracketRight", 221],
+          ";": ["Semicolon", 186],
+          ":": ["Semicolon", 186],
+          "'": ["Quote", 222],
+          "\"": ["Quote", 222],
+          ",": ["Comma", 188],
+          "<": ["Comma", 188],
+          ".": ["Period", 190],
+          ">": ["Period", 190],
+          "/": ["Slash", 191],
+          "?": ["Slash", 191],
+          "\\": ["Backslash", 220],
+          "|": ["Backslash", 220],
+          "`": ["Backquote", 192],
+          "~": ["Backquote", 192],
+        }[key];
+        if (punct) {
+          return { key, code: punct[0], keyCode: punct[1] };
+        }
+      }
+      return { key, code: "", keyCode: 0 };
+    }
+  }
+}
+
 function parseInitArgs() {
   try {
     if (window.arguments && window.arguments.length > 0) {
@@ -164,7 +245,31 @@ window.addEventListener(
     let lastTitle = "";
     let lastError = "";
     let loadedReported = false;
+    let shuttingDownByHost = false;
+    let closeHooked = false;
     const pollHandle = window.setInterval(() => {
+      try {
+        if (!closeHooked) {
+          const { gDevTools } = ChromeUtils.importESModule(
+            "resource://devtools/shared/loader/Loader.sys.mjs"
+          ).require("devtools/client/framework/devtools");
+          const toolboxes = Array.from(gDevTools._toolboxes?.values?.() || []);
+          const mine = toolboxes.find(
+            (tb) => tb?.win === browser.contentWindow || tb?.doc === browser.contentDocument
+          );
+          if (mine) {
+            closeHooked = true;
+            mine.once("destroy", () => {
+              if (!shuttingDownByHost) {
+                sendEvent(aetherHost, {
+                  event: "devtools_closed",
+                  session_id: sessionId,
+                });
+              }
+            });
+          }
+        }
+      } catch (e) {}
       try {
         const doc = browser.contentDocument;
         if (!doc) {
@@ -286,8 +391,12 @@ window.addEventListener(
           case "set_focus":
             if (subCmd.active || subCmd.focused) {
               try {
-                window.focus();
-                browser.focus();
+                if (Services.focus.activeWindow !== window) {
+                  window.focus();
+                }
+                if (!browser.contentDocument?.hasFocus?.()) {
+                  browser.focus();
+                }
               } catch (e) {}
             }
             break;
@@ -299,8 +408,12 @@ window.addEventListener(
             const kind = subCmd.action === "Down" ? 1 : 2;
             if (subCmd.action === "Down") {
               try {
-                window.focus();
-                browser.focus();
+                if (Services.focus.activeWindow !== window) {
+                  window.focus();
+                }
+                if (!browser.contentDocument?.hasFocus?.()) {
+                  browser.focus();
+                }
               } catch (e) {}
             }
             aetherHost.dispatchMouse(sessionId, kind, subCmd.x, subCmd.y, btn, subCmd.modifiers || 0);
@@ -319,9 +432,11 @@ window.addEventListener(
           case "key_event": {
             try {
               if (tip.beginInputTransactionForTests(window)) {
+                const mapped = mapDomKey(String(subCmd.key || ""));
                 const ev = new window.KeyboardEvent("", {
-                  key: String(subCmd.key || ""),
-                  code: String(subCmd.code || ""),
+                  key: mapped.key,
+                  code: mapped.code || String(subCmd.code || ""),
+                  keyCode: mapped.keyCode || Number(subCmd.key_code || 0),
                   shiftKey: !!(subCmd.modifiers & 1),
                   ctrlKey: !!(subCmd.modifiers & 2),
                   altKey: !!(subCmd.modifiers & 4),
@@ -344,9 +459,49 @@ window.addEventListener(
             } catch (e) {}
             break;
           }
+          case "paste_text": {
+            try {
+              const fwin = Services.focus.focusedWindow || browser.contentWindow;
+              let done = false;
+              try {
+                if (fwin?.docShell?.isCommandEnabled("cmd_paste")) {
+                  fwin.docShell.doCommand("cmd_paste");
+                  done = true;
+                }
+              } catch (e) {}
+              if (!done && subCmd.text && tip.beginInputTransactionForTests(window)) {
+                tip.commitCompositionWith(subCmd.text);
+              }
+            } catch (e) {}
+            break;
+          }
+          case "clipboard_action": {
+            try {
+              const cmdMap = {
+                copy: "cmd_copy",
+                cut: "cmd_cut",
+                paste: "cmd_paste",
+                select_all: "cmd_selectAll",
+              };
+              const target = cmdMap[subCmd.action];
+              const fwin = Services.focus.focusedWindow || browser.contentWindow;
+              if (target && fwin) {
+                if (fwin.docShell) {
+                  fwin.docShell.doCommand(target);
+                } else if (target === "cmd_selectAll") {
+                  const activeEl = Services.focus.focusedElement;
+                  if (activeEl && typeof activeEl.select === "function") {
+                    activeEl.select();
+                  }
+                }
+              }
+            } catch (e) {}
+            break;
+          }
         }
       },
       destroy() {
+        shuttingDownByHost = true;
         try {
           Services.console.unregisterListener(consoleListener);
         } catch (e) {}

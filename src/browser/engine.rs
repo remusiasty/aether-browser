@@ -2449,6 +2449,453 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn gecko_emits_real_favicon_for_site_and_decodes_in_rust()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use image::ImageEncoder;
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-fav-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([32, 140, 250, 255]));
+            image::codecs::png::PngEncoder::new(&mut png_bytes).write_image(
+                img.as_raw(),
+                16,
+                16,
+                image::ExtendedColorType::Rgba8,
+            )?;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>FAV_SITE</title><link rel='icon' type='image/png' href='/icon.png'></head><body>Hello</body></html>";
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut sock = stream;
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /icon.png") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_bytes.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(&png_bytes);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        html.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(html.as_bytes());
+                }
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "fav-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+
+        let mut decoded_dims: Option<(u32, u32)> = None;
+        let deadline = Instant::now() + Duration::from_secs(14);
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::FaviconChanged {
+                    session_id,
+                    png_base64,
+                }) if session_id == "fav-1" => {
+                    let mut out = Vec::new();
+                    let mut val = 0u32;
+                    let mut bits = -8i32;
+                    for b in png_base64.bytes() {
+                        let d = match b {
+                            b'A'..=b'Z' => b - b'A',
+                            b'a'..=b'z' => b - b'a' + 26,
+                            b'0'..=b'9' => b - b'0' + 52,
+                            b'+' => 62,
+                            b'/' => 63,
+                            b'=' | b'\n' | b'\r' | b' ' => continue,
+                            _ => return Err("Invalid base64 byte in favicon".into()),
+                        };
+                        val = (val << 6) | u32::from(d);
+                        bits += 6;
+                        if bits >= 0 {
+                            out.push(((val >> bits) & 0xff) as u8);
+                            bits -= 8;
+                        }
+                    }
+                    let loaded = image::load_from_memory(&out)?;
+                    decoded_dims = Some((loaded.width(), loaded.height()));
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            decoded_dims.is_some_and(|(w, h)| w > 0 && h > 0),
+            "Expected non-empty decoded FaviconChanged from Gecko"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_devtools_editing_keyboard_and_html_menus_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("engine/gecko/app");
+        let devtools_js = std::fs::read_to_string(app_dir.join("content/devtools.js"))?;
+        let host_js = std::fs::read_to_string(app_dir.join("content/host.js"))?;
+        assert!(
+            devtools_js.contains("function mapDomKey")
+                && devtools_js.contains("DOM_VK_RETURN")
+                && devtools_js.contains("paste_text")
+                && devtools_js.contains("clipboard_action")
+                && devtools_js.contains("devtools_closed"),
+            "devtools.js must map Enter/Backspace/Arrows keys, support clipboard/paste, and forward close events"
+        );
+        assert!(
+            host_js.contains("patchDevToolsPopups")
+                && host_js.contains("_isXULPopupAvailable")
+                && host_js.contains("data-aether-devtools-menu"),
+            "host.js must render HTMLTooltip and Menu popups in-DOM inside DevTools"
+        );
+
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-dt-edit-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "dt-e-page".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some("data:text/html,<h1 style='color:red'>Test</h1>".to_owned()),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        let wait_page = Instant::now() + Duration::from_secs(10);
+        let mut page_ok = false;
+        while Instant::now() < wait_page {
+            if let Ok(EngineEvent::LoadingChanged {
+                session_id,
+                is_loading: false,
+            }) = rx.try_recv()
+                && session_id == "dt-e-page"
+            {
+                page_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(page_ok, "Target page failed to load");
+
+        host.send(EngineCommand::OpenDevTools {
+            devtools_session_id: "dt-e-ui".to_owned(),
+            target_session_id: "dt-e-page".to_owned(),
+            width: 800,
+            height: 400,
+            tool_id: "inspector".to_owned(),
+            inspect_element: false,
+            dark_mode: true,
+        })?;
+        let mut dt_ready = false;
+        let mut dt_errors = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(16);
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::EngineError { message }) => dt_errors.push(message),
+                Ok(EngineEvent::LoadingChanged {
+                    session_id,
+                    is_loading: false,
+                }) if session_id == "dt-e-ui" => {
+                    dt_ready = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(dt_ready, "DevTools UI failed to initialize");
+        host.send(EngineCommand::KeyEvent {
+            session_id: "dt-e-ui".to_owned(),
+            action: KeyAction::Down,
+            key: "enter".to_owned(),
+            code: "Enter".to_owned(),
+            key_code: 0,
+            modifiers: 0,
+        })?;
+        host.send(EngineCommand::ClipboardAction {
+            session_id: "dt-e-ui".to_owned(),
+            action: "select_all".to_owned(),
+        })?;
+        std::thread::sleep(Duration::from_millis(250));
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::EngineError { message } = ev {
+                dt_errors.push(message);
+            }
+        }
+        assert!(
+            dt_errors.is_empty(),
+            "Unexpected DevTools editing errors: {dt_errors:?}"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_webextension_popup_tabs_query_and_send_message()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-ext-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+        let ext_dir = profile_dir.join("sample-ext");
+        std::fs::create_dir_all(&ext_dir)?;
+        let ext_id = "aether-test-ext@example.org";
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            format!(
+                r#"{{
+  "manifest_version": 2,
+  "name": "Aether Test Ext",
+  "version": "1.0",
+  "browser_specific_settings": {{ "gecko": {{ "id": "{ext_id}" }} }},
+  "permissions": ["tabs", "activeTab", "<all_urls>"],
+  "browser_action": {{ "default_title": "Run", "default_popup": "popup.html" }},
+  "content_scripts": [{{
+    "matches": ["http://127.0.0.1/*"],
+    "js": ["content.js"],
+    "run_at": "document_idle"
+  }}]
+}}"#
+            ),
+        )?;
+        std::fs::write(
+            ext_dir.join("content.js"),
+            "browser.runtime.onMessage.addListener((msg) => { if (msg && msg.ping) { document.title = 'EXT_MSG=' + msg.ping; return Promise.resolve({ ok: true }); } });",
+        )?;
+        std::fs::write(
+            ext_dir.join("popup.html"),
+            "<!doctype html><html><head><title>POP</title></head><body><script src='popup.js'></script></body></html>",
+        )?;
+        std::fs::write(
+            ext_dir.join("popup.js"),
+            "(async () => { try { const tabs = await browser.tabs.query({ active: true, currentWindow: true }); const cnt = Array.isArray(tabs) ? tabs.length : -1; if (!tabs || !tabs[0]) { document.title = 'EXT_ERR=no_tab:' + cnt; return; } const res = await browser.tabs.sendMessage(tabs[0].id, { ping: 'pong42' }); document.title = 'EXT_OK=' + JSON.stringify(res); } catch (e) { document.title = 'EXT_ERR=' + (e && e.message ? e.message : String(e)); } })();",
+        )?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let body =
+            "<!doctype html><html><head><title>BEFORE</title></head><body>ExtTest</body></html>";
+        let html = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut sock = stream;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(html.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        host.send(EngineCommand::InstallExtension {
+            path: ext_dir.to_string_lossy().into_owned(),
+        })?;
+        let mut ext_installed = false;
+        let wait_ext = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < wait_ext {
+            match rx.try_recv() {
+                Ok(EngineEvent::ExtensionsUpdated { extensions })
+                    if extensions.iter().any(|e| e.id == ext_id && e.enabled) =>
+                {
+                    ext_installed = true;
+                    break;
+                }
+                Ok(EngineEvent::ExtensionError { message }) => {
+                    return Err(format!("Extension install error: {message}").into());
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(ext_installed, "Unpacked WebExtension failed to install");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "ext-tab-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        host.send(EngineCommand::SetActive {
+            session_id: "ext-tab-1".to_owned(),
+            active: true,
+        })?;
+
+        let mut tab_loaded = false;
+        let wait_tab = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < wait_tab {
+            if let Ok(EngineEvent::LoadingChanged {
+                session_id,
+                is_loading: false,
+            }) = rx.try_recv()
+                && session_id == "ext-tab-1"
+            {
+                tab_loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(tab_loaded, "Content tab failed to load for extension test");
+        std::thread::sleep(Duration::from_millis(250));
+
+        host.send(EngineCommand::TriggerExtensionAction {
+            id: ext_id.to_owned(),
+        })?;
+        let mut popup_info: Option<(String, String)> = None;
+        let wait_pop = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < wait_pop {
+            match rx.try_recv() {
+                Ok(EngineEvent::ExtensionPopupOpen {
+                    extension_id, url, ..
+                }) if extension_id == ext_id => {
+                    popup_info = Some((extension_id, url));
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        let (pop_ext_id, pop_url) =
+            popup_info.ok_or("Expected ExtensionPopupOpen after TriggerExtensionAction")?;
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "ext-pop-1".to_owned(),
+            width: 360,
+            height: 360,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(pop_url),
+            is_extension_popup: true,
+            extension_id: Some(pop_ext_id),
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+
+        let mut msg_received = false;
+        let mut diag_titles = Vec::new();
+        let wait_msg = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_msg {
+            match rx.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title }) => {
+                    diag_titles.push(format!("{session_id}:{title}"));
+                    if session_id == "ext-tab-1" && title == "EXT_MSG=pong42" {
+                        msg_received = true;
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            msg_received,
+            "Expected extension popup tabs.query + tabs.sendMessage to update tab title (saw titles: {diag_titles:?})"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "local performance benchmark"]

@@ -257,8 +257,7 @@ pub fn thumb_rect(ctx: &Context, center: Vec2, f: &ThumbFrame) -> Rect {
 /// Glass of a droplet: solid knob at rest, clear lens when lifted. `k` is the
 /// scale of the control.
 pub fn thumb_glass(ctx: &Context, rect: Rect, f: &ThumbFrame, knob: Color, k: f32) -> Glass {
-    let flat_mode = ctx.theme.reduce_transparency
-        || (ctx.theme.regular.refraction <= 0.05 && ctx.theme.lens.refraction <= 0.05);
+    let flat_mode = ctx.theme.reduce_transparency || ctx.theme.lens.refraction <= 0.05;
     let mut lens = ctx.theme.lens.scaled(k);
     // Less clear glass: a light veil and a calmer bend.
     let veil = ctx.theme.tint_amount() * 0.75;
@@ -267,19 +266,25 @@ pub fn thumb_glass(ctx: &Context, rect: Rect, f: &ThumbFrame, knob: Color, k: f3
     lens.refraction *= 1.0 - 0.35 * veil;
     lens.dispersion *= 1.0 - 0.6 * veil;
     let mut rest = lens;
-    rest.refraction = 0.0;
-    rest.outer_refraction = 0.0;
+    rest.refraction = if flat_mode {
+        0.0
+    } else {
+        lens.refraction * 0.28
+    };
+    rest.outer_refraction = if flat_mode { 0.0 } else { 1.6 };
+    rest.depth = if flat_mode { 0.0 } else { lens.depth * 0.45 };
+    rest.outer_depth = if flat_mode { 0.0 } else { 3.5 };
     rest.dispersion = 0.0;
-    rest.blur = if flat_mode { 0.0 } else { 9.0 };
+    rest.blur = if flat_mode { 0.0 } else { 3.0 };
     rest.inner_glow = 0.0;
     rest.inner_shadow = 0.0;
     rest.dark_edge = 0.0;
     rest.edge_sides = 0.0;
-    rest.rim = if flat_mode { 0.08 } else { 1.0 };
-    rest.rim_base = if flat_mode { 0.5 } else { 0.3 };
+    rest.rim = if flat_mode { 0.08 } else { 0.88 };
+    rest.rim_base = if flat_mode { 0.5 } else { 0.32 };
     rest.rim_width = 0.6 * k.max(1.0).sqrt();
     rest.light_spill = 0.0;
-    rest.shadow = if flat_mode { 0.06 } else { 0.15 };
+    rest.shadow = if flat_mode { 0.06 } else { 0.14 };
     rest.shadow_radius = 9.0 * k;
     rest.shadow_y = 2.5 * k;
     rest.shadow_tint = 0.0;
@@ -301,7 +306,7 @@ pub fn thumb_glass(ctx: &Context, rect: Rect, f: &ThumbFrame, knob: Color, k: f3
     m.blur = if flat_mode {
         0.0
     } else {
-        lerp(9.0, lens.blur, (t * 1.1).min(1.0))
+        lerp(3.0, lens.blur * 0.6, (t * 1.1).min(1.0))
     };
     let mut g = Glass::new(rect, Corner::Capsule, m);
     g.light_bend = if flat_mode { 0.0 } else { f.bend };

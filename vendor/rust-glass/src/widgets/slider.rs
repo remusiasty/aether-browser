@@ -27,6 +27,7 @@ pub struct Slider<'a> {
     tint: Option<Color>,
     knob: Option<Color>,
     track: Option<Color>,
+    id: Option<crate::context::Id>,
 }
 
 impl<'a> Slider<'a> {
@@ -42,7 +43,13 @@ impl<'a> Slider<'a> {
             tint: None,
             knob: None,
             track: None,
+            id: None,
         }
+    }
+    /// Sets a stable explicit id so slider animations don't collide across view switches.
+    pub fn id(mut self, id: crate::context::Id) -> Self {
+        self.id = Some(id);
+        self
     }
     /// Snaps to multiples of `s`. Up to 12 steps show a tick mark each.
     pub fn step(mut self, s: f32) -> Self {
@@ -93,7 +100,12 @@ impl Widget for Slider<'_> {
             .width
             .unwrap_or_else(|| ui.available_width().clamp(80.0, 420.0));
         let h = (rest.y + 8.0 * k).max(ui.ctx.theme.control_height.min(32.0));
-        let mut r = ui.allocate_response_min(vec2(w, h), vec2(w.min(80.0), h), Sense::Drag);
+        let mut r = if let Some(explicit_id) = self.id {
+            let rect = ui.allocate_min(vec2(w, h), vec2(w.min(80.0), h));
+            ui.interact(explicit_id, rect, Sense::Drag)
+        } else {
+            ui.allocate_response_min(vec2(w, h), vec2(w.min(80.0), h), Sense::Drag)
+        };
         ui.focusable(r.id);
         let (lo, hi) = (*self.range.start(), *self.range.end());
         // A range may run from high to low; its start is on the left.

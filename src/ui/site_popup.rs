@@ -58,7 +58,7 @@ pub fn render_site_privacy_popup(
     let mut more_open: bool = ctx.get(more_mem);
     let mut sec_open: bool = ctx.get(sec_mem);
 
-    popup_below(ctx, pop_id, anchor, Corner::Radius(9.0), 336.0, |ui| {
+    popup_below(ctx, pop_id, anchor, Corner::Radius(9.0), 356.0, |ui| {
         ui.spacing = 8.0;
 
         // Top quick actions (no duplicate Reload or Appearance controls).
@@ -545,6 +545,7 @@ pub fn render_extensions_action_rows(
     for ext in extensions {
         let is_pinned = pinned_extensions.contains(&ext.id);
         let mut en = ext.enabled;
+        let btn_w = (ui.available_width() - 124.0).clamp(136.0, 236.0);
         ui.horizontal(|ui| {
             ui.spacing = 6.0;
             let trigger_resp = ui.add(
@@ -554,8 +555,9 @@ pub fn render_extensions_action_rows(
                     .small()
                     .selected(ext.enabled)
                     .static_press()
-                    .width(154.0),
+                    .width(btn_w),
             );
+            ui.spacer();
             if trigger_resp.on_hover_text(ui, "Open").clicked {
                 ui.ctx.set_popup(pop_id, false);
                 commands.push(AppCommand::TriggerExtensionAction { id: ext.id.clone() });

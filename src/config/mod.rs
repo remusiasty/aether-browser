@@ -258,7 +258,7 @@ impl Default for SidebarConfig {
             compact_show_top_bar: false,
             show_top_bar: false,
             show_top_tabs: false,
-            width: 248.0,
+            width: 264.0,
             default_section: SidebarSection::Tabs,
             compact_tabs: false,
         }
@@ -266,7 +266,7 @@ impl Default for SidebarConfig {
 }
 
 impl SidebarConfig {
-    pub const MIN_WIDTH: f32 = 190.0;
+    pub const MIN_WIDTH: f32 = 250.0;
     pub const MAX_WIDTH: f32 = 420.0;
 
     pub fn clamped_width(&self) -> f32 {
@@ -361,31 +361,13 @@ impl BrowserSettings {
         match self.new_tab_behavior {
             NewTabBehavior::SearchEngineHome => self.search_engine_home_url(),
             NewTabBehavior::BlankPage => "about:blank".to_owned(),
-            NewTabBehavior::AetherStart => {
-                let hp = self.homepage.trim();
-                if hp.is_empty() {
-                    "aether://home".to_owned()
-                } else {
-                    hp.to_owned()
-                }
-            }
+            NewTabBehavior::AetherStart => "aether://home".to_owned(),
         }
     }
 
-    /// URL opened by explicit `New Blank Tab` (respects Search Engine / custom homepage or `about:blank`).
+    /// URL opened by explicit `New Blank Tab` (`Ctrl+N`), following the same New Tab destination preference.
     pub fn resolve_blank_tab_url(&self) -> String {
-        match self.new_tab_behavior {
-            NewTabBehavior::SearchEngineHome => self.search_engine_home_url(),
-            NewTabBehavior::BlankPage => "about:blank".to_owned(),
-            NewTabBehavior::AetherStart => {
-                let hp = self.homepage.trim();
-                if !hp.is_empty() && hp != "aether://home" && hp != "about:blank" {
-                    hp.to_owned()
-                } else {
-                    "about:blank".to_owned()
-                }
-            }
-        }
+        self.resolve_new_tab_url()
     }
 }
 
@@ -1998,15 +1980,9 @@ mod tests {
     fn new_tab_and_blank_tab_url_resolution_respects_duckduckgo_and_mode() {
         let mut settings = BrowserSettings::default();
         assert_eq!(settings.resolve_new_tab_url(), "aether://home");
-        assert_eq!(settings.resolve_blank_tab_url(), "about:blank");
+        assert_eq!(settings.resolve_blank_tab_url(), "aether://home");
 
-        // Selecting DuckDuckGo as homepage applies to both New Tab and New Blank Tab.
-        settings.homepage = "https://duckduckgo.com/".to_owned();
-        assert_eq!(settings.resolve_new_tab_url(), "https://duckduckgo.com/");
-        assert_eq!(settings.resolve_blank_tab_url(), "https://duckduckgo.com/");
-
-        // Choosing SearchEngineHome opens the selected search engine homepage even if homepage == aether://home.
-        settings.homepage = "aether://home".to_owned();
+        // Choosing SearchEngineHome opens the selected search engine homepage for both New Tab and Ctrl+N.
         settings.new_tab_behavior = NewTabBehavior::SearchEngineHome;
         assert_eq!(settings.resolve_new_tab_url(), "https://duckduckgo.com/");
         assert_eq!(settings.resolve_blank_tab_url(), "https://duckduckgo.com/");
@@ -2019,8 +1995,7 @@ mod tests {
             "https://search.brave.com/"
         );
 
-        // Explicit BlankPage destination overrides homepage cleanly.
-        settings.homepage = "https://duckduckgo.com/".to_owned();
+        // Explicit BlankPage destination opens about:blank for both New Tab and Ctrl+N.
         settings.new_tab_behavior = NewTabBehavior::BlankPage;
         assert_eq!(settings.resolve_new_tab_url(), "about:blank");
         assert_eq!(settings.resolve_blank_tab_url(), "about:blank");

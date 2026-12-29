@@ -390,8 +390,8 @@ pub fn render_extensions_menu_popup(
     commands: &mut Vec<AppCommand>,
 ) -> bool {
     let pop_id = Id::new(id_source);
-    popup_below(ctx, pop_id, anchor, Corner::Radius(8.0), 354.0, |ui| {
-        ui.spacing = 8.0;
+    popup_below(ctx, pop_id, anchor, Corner::Radius(8.0), 396.0, |ui| {
+        ui.spacing = 10.0;
         ui.horizontal(|ui| {
             ui.strong("Mozilla Extensions");
             ui.spacer();
@@ -443,8 +443,8 @@ fn render_nav_more_menu_popup(
     commands: &mut Vec<AppCommand>,
 ) -> bool {
     let pop_id = Id::new("aether-nav-more-menu");
-    popup_below(ctx, pop_id, anchor, Corner::Radius(8.0), 238.0, |ui| {
-        ui.spacing = 2.0;
+    popup_below(ctx, pop_id, anchor, Corner::Radius(8.0), 276.0, |ui| {
+        ui.spacing = 4.0;
         if ui
             .add(MenuItem::new("New Tab (Ctrl+T)").icon(Icon::Plus))
             .clicked
@@ -456,7 +456,7 @@ fn render_nav_more_menu_popup(
             });
         }
         if ui
-            .add(MenuItem::new("New Blank Tab").icon(Icon::File))
+            .add(MenuItem::new("New Blank Tab (Ctrl+N)").icon(Icon::File))
             .clicked
         {
             ui.ctx.set_popup(pop_id, false);
@@ -1797,10 +1797,18 @@ pub fn render_top_tab_strip(
                                             target_id: tab.id.clone(),
                                         });
                                     } else {
-                                        commands.push(AppCommand::ReorderTabs {
-                                            from_idx,
-                                            to_idx: idx,
-                                        });
+                                        let insert_after = ui
+                                            .ctx
+                                            .input
+                                            .pointer
+                                            .is_some_and(|pt| pt.x >= pill_r.center().x);
+                                        let raw_to = if insert_after { idx + 1 } else { idx };
+                                        let to_idx = if from_idx < raw_to {
+                                            raw_to.saturating_sub(1)
+                                        } else {
+                                            raw_to
+                                        };
+                                        commands.push(AppCommand::ReorderTabs { from_idx, to_idx });
                                     }
                                 }
                             }
@@ -2241,6 +2249,57 @@ pub fn render_top_tab_strip(
                     }
                 });
             });
+            let strip_active = true;
+            let dragged_top_tab = ui.ctx.dragged::<TopTabDrag>();
+            if strip_active
+                && let Some(TopTabDrag(_, dragged_id)) = dragged_top_tab
+                && let Some(drag_r) = ui.ctx.drag_rect()
+                && let Some(dtab) = state.tabs.iter().find(|t| t.id == dragged_id)
+            {
+                let d_title = dtab.title.clone();
+                let d_fav = crate::ui::appearance::lookup_favicon_for_session_or_url(
+                    Some(&dtab.id),
+                    &dtab.url,
+                    tab_favicons,
+                    host_favicons,
+                );
+                let ghost_w = drag_r.width().clamp(110.0, 210.0);
+                let ghost_r = Rect::from_min_size(drag_r.min, vec2(ghost_w, pill_h));
+                Panel::new("aether-top-tab-drag-ghost", ghost_r)
+                    .corner(Corner::Radius(9.0))
+                    .padding(4.0)
+                    .order(Order::Tooltip)
+                    .show(ui.ctx, |ui| {
+                        let inner = ui.allocate(vec2(ui.available_width(), pill_h - 8.0));
+                        let accent = ui.ctx.theme.accent;
+                        let text_col = ui.surface.text_color();
+                        let tl = ui.layout_text(
+                            &d_title,
+                            &TextStyle::new(12.0)
+                                .weight(Weight::Semibold)
+                                .truncate((inner.width() - 26.0).max(16.0)),
+                        );
+                        let mut p = ui.painter();
+                        p.stroke(ghost_r, Corner::Radius(9.0), 1.5, accent.alpha(0.85));
+                        let ic = vec2(inner.min.x + 10.0, inner.center().y);
+                        if let Some(fimg) = d_fav {
+                            p.image(
+                                Rect::from_center_size(ic, Vec2::splat(13.0)),
+                                Corner::Radius(3.0),
+                                fimg,
+                                rect(0.0, 0.0, 1.0, 1.0),
+                                Color::WHITE,
+                            );
+                        } else {
+                            p.icon(ic, 12.0, Icon::Globe, accent);
+                        }
+                        p.text(
+                            vec2(inner.min.x + 22.0, inner.center().y - tl.size.y * 0.5),
+                            &tl,
+                            text_col,
+                        );
+                    });
+            }
         });
     (commands, strip_rect, popup_open)
 }

@@ -77,7 +77,24 @@ this.tabs = class extends ExtensionAPIPersistent {
           tab.convert()
         );
       }
-      const listener = { onLocationChange: onLoc };
+      function onState(browser, webProgress, _request, stateFlags) {
+        if (!webProgress.isTopLevel) {
+          return;
+        }
+        const isStart = !!(stateFlags & Ci.nsIWebProgressListener.STATE_START);
+        const isStop = !!(stateFlags & Ci.nsIWebProgressListener.STATE_STOP);
+        if (!isStart && !isStop) {
+          return;
+        }
+        const nativeTab = tabTracker.getTabForBrowser(browser);
+        if (!nativeTab || !tabManager.canAccessTab(nativeTab)) {
+          return;
+        }
+        const tab = tabManager.getWrapper(nativeTab);
+        const status = isStart && !isStop ? "loading" : "complete";
+        fire.async(tab.id, { status }, tab.convert());
+      }
+      const listener = { onLocationChange: onLoc, onStateChange: onState };
       windowTracker.addListener("progress", listener);
       return {
         unregister() {
@@ -143,15 +160,56 @@ this.tabs = class extends ExtensionAPIPersistent {
               return Promise.reject({ message: `Illegal URL: ${resolved}` });
             }
           }
+          const createdPromise = new Promise((resolve) => {
+            let done = false;
+            const onCreated = (_ev, data) => {
+              if (done) return;
+              done = true;
+              tabTracker.off("tab-created", onCreated);
+              clearTimeout(timer);
+              resolve(data?.nativeTab || null);
+            };
+            const timer = setTimeout(() => {
+              if (done) return;
+              done = true;
+              tabTracker.off("tab-created", onCreated);
+              resolve(tabTracker.activeTab || null);
+            }, 1200);
+            tabTracker.on("tab-created", onCreated);
+          });
           Services.obs.notifyObservers(
             null,
             "aether-extension-open-url",
-            JSON.stringify({ url: resolved, active })
+            JSON.stringify({ url: resolved, active: active !== false })
           );
-          return tabTracker.activeTab ? tabManager.convert(tabTracker.activeTab) : null;
+          const created = await createdPromise;
+          return created ? tabManager.convert(created) : null;
         },
 
-        async remove() {},
+        async duplicate(tabId) {
+          const nativeTab = getTabOrActive(tabId);
+          const url = nativeTab.browser?.currentURI?.spec || "about:blank";
+          Services.obs.notifyObservers(
+            null,
+            "aether-extension-open-url",
+            JSON.stringify({ url, active: true })
+          );
+          return tabManager.convert(nativeTab);
+        },
+
+        async remove(tabIds) {
+          const list = Array.isArray(tabIds) ? tabIds : [tabIds];
+          for (const rawId of list) {
+            const nativeTab = tabTracker.getTab(rawId, null);
+            if (nativeTab?.sessionId) {
+              Services.obs.notifyObservers(
+                null,
+                "aether-extension-close-tab",
+                JSON.stringify({ session_id: String(nativeTab.sessionId) })
+              );
+            }
+          }
+        },
 
         async update(tabId, { url } = {}) {
           const nativeTab = getTabOrActive(tabId);
@@ -207,6 +265,64 @@ this.tabs = class extends ExtensionAPIPersistent {
         async removeCSS(tabId, details) {
           const nativeTab = getTabOrActive(tabId);
           return tabManager.getWrapper(nativeTab).removeCSS(context, details);
+        },
+
+        async captureVisibleTab(windowId, options) {
+          const win =
+            windowId != null
+              ? windowTracker.getWindow(windowId, context)
+              : windowTracker.getCurrentWindow(context);
+          if (!win?.browser) {
+            throw new ExtensionError("No window available to capture");
+          }
+          const tab = win.tab;
+          if (tab && !tabManager.canAccessTab(tab)) {
+            throw new ExtensionError("Missing host permission for the tab");
+          }
+          const bc = win.browser.browsingContext;
+          const wg = bc?.currentWindowGlobal;
+          if (!wg) {
+            throw new ExtensionError("Tab content global is unavailable");
+          }
+          const format = options?.format === "jpeg" ? "image/jpeg" : "image/png";
+          const quality =
+            typeof options?.quality === "number"
+              ? Math.max(0, Math.min(100, options.quality)) / 100
+              : 0.92;
+          const snapshot = await wg.drawSnapshot(null, 1.0, "#ffffff");
+          const w = Math.max(1, snapshot.width);
+          const h = Math.max(1, snapshot.height);
+          const canvas = win.document.createElementNS(
+            "http://www.w3.org/1999/xhtml",
+            "canvas"
+          );
+          canvas.width = w;
+          canvas.height = h;
+          const ctx2d = canvas.getContext("2d");
+          ctx2d.drawImage(snapshot, 0, 0);
+          snapshot.close?.();
+          return canvas.toDataURL(format, quality);
+        },
+
+        async getZoom(tabId) {
+          const nativeTab = getTabOrActive(tabId);
+          return Number(nativeTab.browser?.fullZoom || 1.0);
+        },
+
+        async setZoom(tabId, zoomFactor) {
+          const nativeTab = getTabOrActive(tabId);
+          if (nativeTab.browser) {
+            nativeTab.browser.fullZoom = Math.max(0.3, Math.min(5.0, Number(zoomFactor) || 1.0));
+          }
+        },
+
+        async getZoomSettings(tabId) {
+          getTabOrActive(tabId);
+          return {
+            mode: "automatic",
+            scope: "per-origin",
+            defaultZoomFactor: 1.0,
+          };
         },
 
         goForward(tabId) {

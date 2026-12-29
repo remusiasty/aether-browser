@@ -9,4 +9,9 @@ extensions.registerModules({
     scopes: ["addon_child"],
     paths: [["contextMenus"], ["menus"]],
   },
+  tabs: {
+    url: "chrome://aetherhost/content/ext-aether-tabs-child.js",
+    scopes: ["addon_child"],
+    paths: [["tabs"]],
+  },
 });
