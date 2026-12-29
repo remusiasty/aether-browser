@@ -113,6 +113,42 @@ pub const MIGRATIONS: &[Migration] = &[
         );
     "#,
     },
+    Migration {
+        version: 5,
+        name: "container_isolation",
+        sql: r#"
+        CREATE TABLE bookmarks_v5 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            folder TEXT NOT NULL DEFAULT 'Bookmarks',
+            container_id INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+        INSERT INTO bookmarks_v5 (id, title, url, folder, container_id, created_at)
+        SELECT id, title, url, folder, 0, created_at FROM bookmarks;
+        DROP TABLE bookmarks;
+        ALTER TABLE bookmarks_v5 RENAME TO bookmarks;
+        CREATE UNIQUE INDEX idx_bookmarks_url_container ON bookmarks(url, container_id);
+
+        CREATE TABLE history_v5 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            visited_at INTEGER NOT NULL,
+            visit_count INTEGER NOT NULL DEFAULT 1,
+            container_id INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO history_v5 (id, url, title, visited_at, visit_count, container_id)
+        SELECT id, url, title, visited_at, visit_count, 0 FROM history;
+        DROP TABLE history;
+        ALTER TABLE history_v5 RENAME TO history;
+        CREATE UNIQUE INDEX idx_history_url_container ON history(url, container_id);
+        CREATE INDEX idx_history_container_visited ON history(container_id, visited_at DESC);
+
+        ALTER TABLE web_panels ADD COLUMN container_id INTEGER NOT NULL DEFAULT 0;
+    "#,
+    },
 ];
 
 pub fn apply_migrations(conn: &mut Connection) -> rusqlite::Result<()> {

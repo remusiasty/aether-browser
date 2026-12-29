@@ -2,11 +2,11 @@ use crate::browser::Tab;
 use crate::browser::navigation::{
     build_omnibox_suggestions_with_aliases, prepare_navigation_url_with_aliases,
 };
-use crate::config::{AppearanceMode, BrowserSettings, CustomSearchAlias};
+use crate::config::{AppearanceMode, BrowserSettings, ContainerProfile, CustomSearchAlias};
 use crate::core::{AppCommand, SettingsAnchor};
 use crate::sidebar::CustomWebPanel;
 use crate::storage::{BookmarkRecord, HistoryEntry};
-use crate::ui::appearance::resolved_mode;
+use crate::ui::appearance::{resolve_container_visual, resolved_mode};
 use crate::ui::logos::{aether_brand_logo, search_engine_logo};
 use crate::ui::navigation::suggestion_icon;
 use rust_glass::context::Cursor;
@@ -32,6 +32,7 @@ pub struct HomePageProps<'a> {
     pub host_favicons: &'a HashMap<String, ImageId>,
     pub bookmarks: &'a [BookmarkRecord],
     pub web_panels: &'a [CustomWebPanel],
+    pub containers: &'a [ContainerProfile],
     pub top_visited: &'a [HistoryEntry],
     pub history: &'a [HistoryEntry],
     pub search_index_active: bool,
@@ -43,6 +44,7 @@ struct PinnedAppItem {
     title: String,
     url: String,
     tab_id: Option<String>,
+    container_id: Option<u32>,
     favicon: Option<ImageId>,
 }
 
@@ -128,6 +130,7 @@ fn gather_pinned_apps(props: &HomePageProps<'_>) -> Vec<PinnedAppItem> {
                 },
                 url: nav_url,
                 tab_id: Some(tab.id.clone()),
+                container_id: None,
                 favicon: fav,
             });
         }
@@ -148,6 +151,7 @@ fn gather_pinned_apps(props: &HomePageProps<'_>) -> Vec<PinnedAppItem> {
                 title: panel.record.name.clone(),
                 url: panel.record.url.clone(),
                 tab_id: None,
+                container_id: Some(panel.record.container_id),
                 favicon: fav,
             });
         }
@@ -168,6 +172,7 @@ fn gather_pinned_apps(props: &HomePageProps<'_>) -> Vec<PinnedAppItem> {
                 },
                 url: bm.url.clone(),
                 tab_id: None,
+                container_id: Some(bm.container_id),
                 favicon: fav,
             });
         }
@@ -453,6 +458,13 @@ pub fn render_home_start_page(
             }
 
             if !suggestions.is_empty() {
+                let ptr_prev_mem = Id::new("aether-home-sug-prev-ptr");
+                let prev_ptr: Option<Vec2> = ui.ctx.get(ptr_prev_mem);
+                let cur_ptr = ui.ctx.input.pointer;
+                let ptr_moved = cur_ptr.is_some() && cur_ptr != prev_ptr;
+                if ptr_moved {
+                    ui.ctx.set(ptr_prev_mem, cur_ptr);
+                }
                 ui.scope(|ui| {
                     ui.spacing = 4.0;
                     for (i, sug) in suggestions.iter().take(5).enumerate() {
@@ -461,6 +473,9 @@ pub fn render_home_start_page(
                         let resp = ui.interact(Id::new(("home-sug", i)), row_r, Sense::Click);
                         if resp.hovered {
                             ui.ctx.cursor = Cursor::Pointer;
+                            if ptr_moved {
+                                selected_idx = i;
+                            }
                         }
                         let hot = resp.hovered || i == selected_idx;
                         let fill = if i == selected_idx {
@@ -498,13 +513,20 @@ pub fn render_home_start_page(
                             );
                         }
                         if resp.clicked && interactive {
-                            let target = prepare_navigation_url_with_aliases(
-                                &sug.target_input,
-                                props.browser_settings,
-                                props.custom_aliases,
-                            );
                             query_input.clear();
-                            commands.push(AppCommand::NavigateActive { input: target });
+                            if let Some(cid) = sug.container_id {
+                                commands.push(AppCommand::OpenBookmark {
+                                    url: sug.target_input.clone(),
+                                    container_id: cid,
+                                });
+                            } else {
+                                let target = prepare_navigation_url_with_aliases(
+                                    &sug.target_input,
+                                    props.browser_settings,
+                                    props.custom_aliases,
+                                );
+                                commands.push(AppCommand::NavigateActive { input: target });
+                            }
                         }
                     }
                 });
@@ -527,13 +549,21 @@ pub fn render_home_start_page(
                         let Some(item) = pinned.get(idx) else {
                             return;
                         };
+                        let badge = item.container_id.map(|cid| {
+                            let vis = resolve_container_visual(props.containers, cid);
+                            if vis.emoji.trim().is_empty() {
+                                vis.name
+                            } else {
+                                format!("{} {}", vis.emoji.trim(), vis.name)
+                            }
+                        });
                         render_site_tile(
                             ui,
                             Id::new(("home-pin", idx)),
                             &item.title,
                             &short_host(&item.url),
                             item.favicon,
-                            None,
+                            badge.as_deref(),
                             card_bg,
                             card_border,
                             dark,
@@ -543,6 +573,11 @@ pub fn render_home_start_page(
                                 if let Some(tab_id) = &item.tab_id {
                                     commands.push(AppCommand::SelectTab {
                                         tab_id: tab_id.clone(),
+                                    });
+                                } else if let Some(cid) = item.container_id {
+                                    commands.push(AppCommand::OpenBookmark {
+                                        url: item.url.clone(),
+                                        container_id: cid,
                                     });
                                 } else {
                                     commands.push(AppCommand::NavigateActive {

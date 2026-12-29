@@ -2,6 +2,19 @@
 
 const sessions = new Map();
 const pendingPrompts = new Map();
+let activeForegroundSessionId = "";
+window.restoreActiveForegroundFocus = function () {
+  if (!activeForegroundSessionId) {
+    return;
+  }
+  const fg = sessions.get(activeForegroundSessionId);
+  if (fg && fg.win && !fg.win.closed) {
+    try {
+      fg.win.focus();
+      fg.win.browser?.focus?.();
+    } catch (e) {}
+  }
+};
 let aetherHost = null;
 let AddonManager = null;
 let ContextualIdentityService = null;
@@ -80,12 +93,72 @@ try {
   });
 } catch (e) {}
 
+try {
+  ChromeUtils.registerWindowActor("AetherAdblock", {
+    matches: ["http://*/*", "https://*/*"],
+    allFrames: true,
+    messageManagerGroups: ["browsers"],
+    child: {
+      esModuleURI: "resource://aetherapp/content/AetherAdblockChild.sys.mjs",
+      observers: ["content-document-global-created"],
+      events: {
+        DOMContentLoaded: {},
+      },
+    },
+  });
+} catch (e) {}
+
+let AdblockSurrogates = null;
+try {
+  AdblockSurrogates = ChromeUtils.importESModule(
+    "resource://aetherapp/content/AetherAdblockSurrogates.sys.mjs"
+  );
+} catch (e) {}
+
+const MOZILLA_HARD_BLOCK_DOMAINS = new Set([
+  "telemetry.mozilla.org",
+  "incoming.telemetry.mozilla.org",
+  "tiles.services.mozilla.com",
+  "contile.services.mozilla.com",
+  "normandy.cdn.mozilla.net",
+]);
+
 const adblockState = {
   enabled: true,
+  spoofEnabled: true,
+  version: 0,
   blockDomains: new Set(),
   allowDomains: new Set(),
+  siteAllowDomains: new Set(),
   substrings: [],
+  substringRegex: null,
+  redirectRules: [],
+  scriptletRules: [],
+  cosmeticRules: [],
 };
+
+const appliedTrackingAllowOrigins = new Set();
+
+function publishAdblockSharedData() {
+  try {
+    if (!Services.ppmm?.sharedData) {
+      return;
+    }
+    Services.ppmm.sharedData.set("Aether:AdblockConfig", {
+      enabled: adblockState.enabled,
+      spoofEnabled: adblockState.enabled && adblockState.spoofEnabled,
+      version: ++adblockState.version,
+      blockDomains: Array.from(adblockState.blockDomains),
+      allowDomains: Array.from(adblockState.allowDomains),
+      siteAllowDomains: Array.from(adblockState.siteAllowDomains),
+      substrings: adblockState.substrings,
+      redirectRules: adblockState.redirectRules,
+      scriptletRules: adblockState.scriptletRules,
+      cosmeticRules: adblockState.cosmeticRules,
+    });
+    Services.ppmm.sharedData.flush();
+  } catch (e) {}
+}
 
 function sendEvent(obj) {
   if (aetherHost) {
@@ -217,13 +290,84 @@ function shouldBlockUrl(urlSpec, host) {
   if (hostMatchesSet(host, adblockState.blockDomains)) {
     return true;
   }
-  const lowerUrl = urlSpec.toLowerCase();
-  for (let i = 0; i < adblockState.substrings.length; i++) {
-    if (lowerUrl.includes(adblockState.substrings[i])) {
-      return true;
-    }
+  if (adblockState.substringRegex) {
+    return adblockState.substringRegex.test(urlSpec);
   }
   return false;
+}
+
+function getChannelSiteHost(channel) {
+  try {
+    const li = channel.loadInfo;
+    const uri =
+      li?.browsingContext?.top?.currentWindowGlobal?.documentURI ||
+      li?.loadingPrincipal?.URI ||
+      li?.triggeringPrincipal?.URI;
+    return uri?.host ? String(uri.host).toLowerCase() : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function matchRedirectRule(urlSpec, host) {
+  if (AdblockSurrogates) {
+    return AdblockSurrogates.matchExplicitRedirectRule(
+      urlSpec,
+      host,
+      adblockState.allowDomains,
+      adblockState.redirectRules
+    );
+  }
+  return null;
+}
+
+function resolveSurrogateDataUri(urlSpec, loadInfo, explicitTarget) {
+  const ctype = loadInfo ? loadInfo.externalContentPolicyType : 0;
+  if (AdblockSurrogates) {
+    const target = explicitTarget || AdblockSurrogates.inferSurrogateTarget(urlSpec, ctype);
+    return AdblockSurrogates.buildSurrogateDataUri(target);
+  }
+  return "data:application/javascript;charset=utf-8,";
+}
+
+function syncTrackingProtectionSiteExceptions() {
+  try {
+    const desired = new Set();
+    for (const d of adblockState.siteAllowDomains) {
+      if (d) {
+        desired.add(`https://${d}`);
+        desired.add(`http://${d}`);
+      }
+    }
+    for (const prev of Array.from(appliedTrackingAllowOrigins)) {
+      if (!desired.has(prev)) {
+        try {
+          const p = Services.scriptSecurityManager.createContentPrincipal(
+            Services.io.newURI(prev),
+            {}
+          );
+          Services.perms.removeFromPrincipal(p, "trackingprotection");
+        } catch (e) {}
+        appliedTrackingAllowOrigins.delete(prev);
+      }
+    }
+    for (const origin of desired) {
+      if (!appliedTrackingAllowOrigins.has(origin)) {
+        try {
+          const p = Services.scriptSecurityManager.createContentPrincipal(
+            Services.io.newURI(origin),
+            {}
+          );
+          Services.perms.addFromPrincipal(
+            p,
+            "trackingprotection",
+            Ci.nsIPermissionManager.ALLOW_ACTION
+          );
+          appliedTrackingAllowOrigins.add(origin);
+        } catch (e) {}
+      }
+    }
+  } catch (e) {}
 }
 
 const adblockObserver = {
@@ -241,9 +385,10 @@ const adblockObserver = {
       if (loadInfo && loadInfo.externalContentPolicyType === Ci.nsIContentPolicy.TYPE_DOCUMENT) {
         return;
       }
-      const host = uri.host || "";
+      const host = (uri.host || "").toLowerCase();
       const spec = uri.spec || "";
-      if (shouldBlockUrl(spec, host)) {
+
+      if (hostMatchesSet(host, MOZILLA_HARD_BLOCK_DOMAINS)) {
         channel.cancel(Cr.NS_BINDING_ABORTED);
         sendEvent({
           event: "ad_blocked",
@@ -251,7 +396,59 @@ const adblockObserver = {
           url: spec,
           host,
         });
+        return;
       }
+
+      const siteHost = getChannelSiteHost(channel);
+      if (siteHost && hostMatchesSet(siteHost, adblockState.siteAllowDomains)) {
+        return;
+      }
+
+      // Never tamper with YouTube/Google authentication, BotGuard, or media playback endpoints
+      // so integrity checks never mistake Aether Browser for a scripted bot.
+      if (
+        host === "jnn-pa.googleapis.com" ||
+        host.endsWith(".jnn-pa.googleapis.com") ||
+        host === "youtubei.googleapis.com" ||
+        host === "accounts.google.com" ||
+        host === "googlevideo.com" ||
+        host.endsWith(".googlevideo.com") ||
+        host === "ytimg.com" ||
+        host.endsWith(".ytimg.com") ||
+        ((host === "youtube.com" || host.endsWith(".youtube.com")) &&
+          (spec.includes("/youtubei/") ||
+            spec.includes("/s/player/") ||
+            spec.includes("/api/stats/") ||
+            spec.includes("/pagead/") ||
+            spec.includes("/generate_204")))
+      ) {
+        return;
+      }
+
+      const redirectTarget = adblockState.spoofEnabled
+        ? matchRedirectRule(spec, host)
+        : null;
+      const blocked = shouldBlockUrl(spec, host);
+      if (!blocked && !redirectTarget) {
+        return;
+      }
+
+      sendEvent({
+        event: "ad_blocked",
+        session_id: "global",
+        url: spec,
+        host,
+      });
+
+      if (adblockState.spoofEnabled) {
+        try {
+          const dataUri = resolveSurrogateDataUri(spec, loadInfo, redirectTarget);
+          channel.redirectTo(Services.io.newURI(dataUri));
+          channel.loadInfo.allowInsecureRedirectToDataURI = true;
+          return;
+        } catch (redirectErr) {}
+      }
+      channel.cancel(Cr.NS_BINDING_ABORTED);
     } catch (e) {}
   },
 };
@@ -281,16 +478,108 @@ function handleCommand(cmd) {
       break;
     }
 
-    case "destroy_session": {
-      const entry = sessions.get(cmd.session_id);
+    case "open_dev_tools": {
+      try {
+        const targetSid = String(cmd.target_session_id || "");
+        const devSid = String(cmd.devtools_session_id || "");
+        const toolId = String(cmd.tool_id || "inspector");
+        const inspectEl = !!cmd.inspect_element;
+        const targetEntry = sessions.get(targetSid);
+        if (!devSid || !targetEntry?.controller) {
+          sendEvent({
+            event: "engine_error",
+            message: `open_devtools skipped: devSid=${devSid} hasCtrl=${!!targetEntry?.controller}`,
+          });
+          break;
+        }
+        ensureDevToolsRegistered(cmd.dark_mode);
+        const targetBrowser = targetEntry.controller.getBrowser?.();
+        if (!targetBrowser) {
+          sendEvent({
+            event: "engine_error",
+            message: `open_devtools missing targetBrowser for ${targetSid}`,
+          });
+          break;
+        }
+        const browserId = targetBrowser.browserId;
+        const domRef = inspectEl ? targetEntry.controller.getLastContextDomRef?.() : null;
+        const toolboxUrl = `about:devtools-toolbox?type=tab&id=${browserId}&tool=${encodeURIComponent(toolId)}`;
+
+        if (!sessions.has(devSid)) {
+          const w = Math.max(240, cmd.width || 900);
+          const h = Math.max(180, cmd.height || 320);
+          const args = Cc["@mozilla.org/array;1"].createInstance(Ci.nsIMutableArray);
+          const payload = Cc["@mozilla.org/supports-string;1"].createInstance(
+            Ci.nsISupportsString
+          );
+          payload.data = JSON.stringify({
+            session_id: devSid,
+            toolbox_url: toolboxUrl,
+            width: w,
+            height: h,
+            dark_mode: cmd.dark_mode !== false,
+          });
+          args.appendElement(payload);
+          const devWin = Services.ww.openWindow(
+            null,
+            "chrome://aetherhost/content/devtools.xhtml",
+            `_blank`,
+            `chrome,dialog=no,scrollbars=yes,width=${w},height=${h}`,
+            args
+          );
+          const entry = { win: devWin, controller: null, pending: [] };
+          sessions.set(devSid, entry);
+        } else {
+          selectDevToolsToolOrNode(browserId, toolId, null);
+        }
+
+        if (inspectEl && domRef) {
+          selectDevToolsToolOrNode(browserId, "inspector", domRef);
+        }
+      } catch (err) {
+        sendEvent({
+          event: "engine_error",
+          message: `open_devtools exception: ${err}`,
+        });
+      }
+      break;
+    }
+
+    case "close_dev_tools": {
+      const devSid = String(cmd.devtools_session_id || "");
+      const entry = sessions.get(devSid);
       if (entry) {
-        sessions.delete(cmd.session_id);
+        sessions.delete(devSid);
+        entry.pending = [];
         if (entry.controller) {
           entry.controller.destroy();
         }
         try {
           entry.win.close();
         } catch (e) {}
+      }
+      break;
+    }
+
+    case "destroy_session": {
+      const entry = sessions.get(cmd.session_id);
+      if (entry) {
+        sessions.delete(cmd.session_id);
+        entry.pending = [];
+        if (entry.controller) {
+          entry.controller.destroy();
+        }
+        try {
+          entry.win.close();
+        } catch (e) {}
+        ChromeUtils.idleDispatch(() => {
+          try {
+            Services.obs.notifyObservers(null, "child-gc-request", null);
+            if (sessions.size === 0) {
+              Services.obs.notifyObservers(null, "memory-pressure", "heap-minimize");
+            }
+          } catch (e) {}
+        });
       }
       break;
     }
@@ -352,9 +641,21 @@ function handleCommand(cmd) {
 
     case "set_adblock_rules": {
       adblockState.enabled = !!cmd.enabled;
+      adblockState.spoofEnabled = cmd.spoof_enabled !== false;
       adblockState.blockDomains.clear();
       adblockState.allowDomains.clear();
+      adblockState.siteAllowDomains.clear();
       adblockState.substrings = [];
+      adblockState.substringRegex = null;
+      adblockState.redirectRules = Array.isArray(cmd.redirect_rules)
+        ? cmd.redirect_rules
+        : [];
+      adblockState.scriptletRules = Array.isArray(cmd.scriptlet_rules)
+        ? cmd.scriptlet_rules
+        : [];
+      adblockState.cosmeticRules = Array.isArray(cmd.cosmetic_rules)
+        ? cmd.cosmetic_rules
+        : [];
       if (Array.isArray(cmd.block_domains)) {
         for (const d of cmd.block_domains) {
           if (typeof d === "string" && d) {
@@ -369,6 +670,13 @@ function handleCommand(cmd) {
           }
         }
       }
+      if (Array.isArray(cmd.site_allow_domains)) {
+        for (const d of cmd.site_allow_domains) {
+          if (typeof d === "string" && d) {
+            adblockState.siteAllowDomains.add(d.toLowerCase());
+          }
+        }
+      }
       if (Array.isArray(cmd.url_substrings)) {
         for (const s of cmd.url_substrings) {
           if (typeof s === "string" && s) {
@@ -376,6 +684,14 @@ function handleCommand(cmd) {
           }
         }
       }
+      if (adblockState.substrings.length > 0) {
+        const escaped = adblockState.substrings.map((s) =>
+          s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        );
+        adblockState.substringRegex = new RegExp(escaped.join("|"), "i");
+      }
+      syncTrackingProtectionSiteExceptions();
+      publishAdblockSharedData();
       break;
     }
 
@@ -803,6 +1119,9 @@ function handleCommand(cmd) {
     }
 
     default: {
+      if (cmd.cmd === "set_active" && cmd.active && cmd.session_id) {
+        activeForegroundSessionId = String(cmd.session_id);
+      }
       const entry = sessions.get(cmd.session_id);
       if (entry) {
         if (entry.controller) {
@@ -828,6 +1147,345 @@ const commandObserver = {
       sendEvent({ event: "engine_error", message: `Invalid command JSON: ${err}` });
     }
   },
+};
+
+const pendingAdoptedBrowsers = new Map();
+let nextPopupSeq = 0;
+let devtoolsRegistered = false;
+let devtoolsRequireFn = null;
+
+function ensureDevToolsRegistered(darkMode) {
+  if (!devtoolsRegistered) {
+    devtoolsRegistered = true;
+    try {
+      const greDir = Services.dirsvc.get("GreD", Ci.nsIFile);
+      const browserDir = greDir.clone();
+      browserDir.append("browser");
+      if (browserDir.exists()) {
+        try {
+          const resProto = Services.io
+            .getProtocolHandler("resource")
+            .QueryInterface(Ci.nsISubstitutingProtocolHandler);
+          resProto.setSubstitution("", Services.io.newFileURI(browserDir));
+          resProto.setSubstitution("app", Services.io.newFileURI(browserDir));
+        } catch (e) {}
+      }
+      const registrar = Components.manager.QueryInterface(Ci.nsIComponentRegistrar);
+      try {
+        // Ensure Startup.KeyShortcuts exists for toolbox.js even if DevToolsStartup isn't loaded.
+        let hasStartup = false;
+        try {
+          hasStartup = Boolean(
+            Cc["@mozilla.org/devtools/startup-clh;1"]?.getService(Ci.nsISupports)?.wrappedJSObject
+              ?.KeyShortcuts
+          );
+        } catch (e) {}
+        if (!hasStartup) {
+          registrar.registerFactory(
+            Components.ID("{f7a6c2d1-38e4-4b2c-91a0-7d6e5f4c3b2a}"),
+            "Aether DevToolsStartup Stub",
+            "@mozilla.org/devtools/startup-clh;1",
+            {
+              createInstance(iid) {
+                const inst = {
+                  QueryInterface: ChromeUtils.generateQI(["nsISupports"]),
+                  get wrappedJSObject() {
+                    return inst;
+                  },
+                  KeyShortcuts: [],
+                  init() {},
+                };
+                return inst.QueryInterface(iid);
+              },
+            }
+          );
+        }
+      } catch (e) {}
+      let registeredAnyManifest = false;
+      for (const mf of [
+        "devtools-startup.manifest",
+        "devtools.manifest",
+        "en-US.manifest",
+      ]) {
+        const f = greDir.clone();
+        f.append("browser");
+        f.append("chrome");
+        f.append(mf);
+        if (f.exists()) {
+          registrar.autoRegister(f);
+          registeredAnyManifest = true;
+        }
+      }
+      const cr = Cc["@mozilla.org/chrome/chrome-registry;1"].getService(Ci.nsIXULChromeRegistry);
+      if (registeredAnyManifest) {
+        try {
+          cr.checkForNewChrome();
+        } catch (e) {}
+      }
+      try {
+        cr.QueryInterface(Ci.nsIChromeRegistry).convertChromeURL(
+          Services.io.newURI("chrome://devtools/content/framework/toolbox.xhtml")
+        );
+      } catch (e) {
+        sendEvent({ event: "engine_error", message: `DevTools chrome resolve failed: ${e}` });
+      }
+      try {
+        const aboutCid = Components.ID("{e4a1f8b2-9c3d-4b7e-8a21-5c9b0d42e101}");
+        const aboutContract = "@mozilla.org/network/protocol/about;1?what=devtools-toolbox";
+        registrar.registerFactory(aboutCid, "about:devtools-toolbox", aboutContract, {
+          createInstance(iid) {
+            const targetUri = Services.io.newURI(
+              "chrome://devtools/content/framework/toolbox.xhtml"
+            );
+            return {
+              QueryInterface: ChromeUtils.generateQI(["nsIAboutModule"]),
+              newChannel(uri, loadInfo) {
+                try {
+                  const chan = Services.io.newChannelFromURIWithLoadInfo(targetUri, loadInfo);
+                  chan.originalURI = uri;
+                  chan.owner = Services.scriptSecurityManager.getSystemPrincipal();
+                  return chan;
+                } catch (e) {
+                  sendEvent({ event: "engine_error", message: `about newChannel err: ${e}` });
+                  throw e;
+                }
+              },
+              getURIFlags() {
+                return (
+                  Ci.nsIAboutModule.ALLOW_SCRIPT |
+                  Ci.nsIAboutModule.ENABLE_INDEXED_DB |
+                  Ci.nsIAboutModule.HIDE_FROM_ABOUTABOUT
+                );
+              },
+              getChromeURI() {
+                return targetUri;
+              },
+            }.QueryInterface(iid);
+          },
+        });
+      } catch (e) {
+        sendEvent({ event: "engine_error", message: `DevTools about register error: ${e}` });
+      }
+      const locDir = greDir.clone();
+      locDir.append("browser");
+      locDir.append("localization");
+      if (locDir.exists()) {
+        const locUri = Services.io.newFileURI(locDir).spec;
+        const locBase = locUri.endsWith("/") ? locUri : `${locUri}/`;
+        L10nRegistry.getInstance().registerSources([
+          new L10nFileSource("devtools-app", "app", ["en-US"], `${locBase}{locale}/`),
+        ]);
+      }
+      const branch = Services.prefs.getDefaultBranch("");
+      const devtoolsDefaults = {
+        "devtools.inspector.enabled": true,
+        "devtools.webconsole.enabled": true,
+        "devtools.netmonitor.enabled": true,
+        "devtools.styleeditor.enabled": true,
+        "devtools.storage.enabled": true,
+        "devtools.debugger.enabled": true,
+        "devtools.debugger.prefs-schema-version": 0,
+        "devtools.debugger.start-panel-collapsed": false,
+        "devtools.debugger.end-panel-collapsed": false,
+        "devtools.debugger.start-panel-size": 260,
+        "devtools.debugger.end-panel-size": 260,
+        "devtools.debugger.tabs": "[]",
+        "devtools.debugger.pending-selected-location": "{}",
+        "devtools.debugger.pending-breakpoints": "{}",
+        "devtools.debugger.expressions": "[]",
+        "devtools.toolbox.host": "page",
+        "devtools.toolbox.previousHost": "right",
+        "devtools.toolbox.selectedTool": "inspector",
+        "devtools.toolbox.zoomValue": "1",
+        "devtools.toolbox.footer.height": 250,
+        "devtools.toolbox.sidebar.width": 500,
+        "devtools.toolbox.splitconsole.enabled": true,
+        "devtools.toolbox.splitconsole.open": false,
+        "devtools.toolbox.splitconsoleHeight": 100,
+        "devtools.toolbox.tabsOrder": "",
+        "devtools.toolbox.alwaysOnTop": true,
+        "devtools.inspector.selectedSidebar": "ruleview",
+        "devtools.inspector.activeSidebar": "layoutview",
+        "devtools.inspector.three-pane-enabled": true,
+        "devtools.inspector.rule-view.focusNextOnEnter": true,
+        "devtools.inspector.simple-highlighters-reduced-motion": false,
+        "devtools.inspector.sidebarOpen": true,
+        "devtools.styleeditor.transitions": true,
+        "devtools.styleeditor.autocompletion-enabled": true,
+        "devtools.styleeditor.showAtRulesSidebar": true,
+        "devtools.styleeditor.atRulesSidebarWidth": 238,
+        "devtools.styleeditor.navSidebarWidth": 245,
+        "devtools.webconsole.input.autocomplete": true,
+        "devtools.webconsole.input.eagerEvaluation": true,
+        "devtools.webconsole.inputHistoryCount": 300,
+        "devtools.webconsole.groupSimilarMessages": true,
+        "devtools.webconsole.persistlog": false,
+        "devtools.webconsole.timestampMessages": false,
+        "devtools.netmonitor.filters": "[\"all\"]",
+        "devtools.netmonitor.requestfilter": "",
+        "devtools.netmonitor.columnsData": "[]",
+        "devtools.netmonitor.visibleColumns": "[\"status\",\"method\",\"domain\",\"file\",\"initiator\",\"type\",\"transferred\",\"contentSize\",\"waterfall\"]",
+        "devtools.netmonitor.persistlog": false,
+        "devtools.netmonitor.panes-network-details-width": 550,
+        "devtools.netmonitor.panes-network-details-height": 450,
+        "devtools.netmonitor.panes-search-width": 550,
+        "devtools.netmonitor.panes-search-height": 450,
+        "devtools.memory.enabled": true,
+        "devtools.performance.enabled": true,
+        "devtools.dom.enabled": true,
+        "devtools.accessibility.enabled": true,
+        "devtools.editor.tabsize": 2,
+        "devtools.editor.expandtab": true,
+        "devtools.editor.keymap": "default",
+      };
+      for (const [k, v] of Object.entries(devtoolsDefaults)) {
+        try {
+          if (typeof v === "boolean") {
+            branch.setBoolPref(k, v);
+          } else if (typeof v === "number") {
+            branch.setIntPref(k, v | 0);
+          } else if (typeof v === "string") {
+            branch.setStringPref(k, v);
+          }
+        } catch (e) {}
+      }
+      ({ require: devtoolsRequireFn } = ChromeUtils.importESModule(
+        "resource://devtools/shared/loader/Loader.sys.mjs"
+      ));
+      const { DevToolsServer } = devtoolsRequireFn("devtools/server/devtools-server");
+      DevToolsServer.init();
+      DevToolsServer.registerAllActors();
+    } catch (e) {
+      sendEvent({ event: "engine_error", message: `DevTools init error: ${e}` });
+    }
+  }
+  try {
+    Services.prefs.setStringPref("devtools.theme", darkMode === false ? "light" : "dark");
+  } catch (e) {}
+}
+
+async function selectDevToolsToolOrNode(browserId, toolId, domRef) {
+  if (!devtoolsRequireFn) {
+    return;
+  }
+  try {
+    const { gDevTools } = devtoolsRequireFn("devtools/client/framework/devtools");
+    const deadline = Date.now() + 5000;
+    let targetToolbox = null;
+    while (Date.now() < deadline && !targetToolbox) {
+      for (const tb of gDevTools.getToolboxes?.() || []) {
+        const desc = tb?.commands?.descriptorFront;
+        if (desc && (desc._browser?.browserId === browserId || desc.localTab?.linkedBrowser?.browserId === browserId || Number(desc?.browserId) === Number(browserId))) {
+          targetToolbox = tb;
+          break;
+        }
+      }
+      if (!targetToolbox) {
+        const vals = Array.from(gDevTools._toolboxes?.values?.() || []);
+        for (const tb of vals) {
+          const url = String(tb?.doc?.location?.href || tb?.win?.location?.href || "");
+          if (url.includes(`id=${browserId}`)) {
+            targetToolbox = tb;
+            break;
+          }
+        }
+      }
+      if (!targetToolbox) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+    }
+    if (!targetToolbox) {
+      return;
+    }
+    let panel = null;
+    if (toolId && targetToolbox.selectTool) {
+      panel = await targetToolbox.selectTool(toolId, "aether_command");
+    }
+    if (domRef) {
+      const inspector =
+        panel ||
+        targetToolbox.getPanel("inspector") ||
+        targetToolbox.getCurrentPanel();
+      if (inspector?.inspectorFront?.getNodeActorFromContentDomReference) {
+        const nodeFront = await inspector.inspectorFront.getNodeActorFromContentDomReference(
+          domRef
+        );
+        if (nodeFront && inspector.selection) {
+          inspector.selection.setNodeFront(nodeFront, {
+            reason: "browser-context-menu",
+          });
+        }
+      }
+    }
+  } catch (e) {}
+}
+
+window.createAdoptedPopupBrowser = function (aURI, aParams, aWhere, _aFlags, aSkipLoad) {
+  const id = `popup-${++nextPopupSeq}`;
+  const tmpBrowser = document.createXULElement("browser");
+  tmpBrowser.setAttribute("type", "content");
+  tmpBrowser.setAttribute("remote", "true");
+  tmpBrowser.setAttribute("maychangeremoteness", "true");
+  tmpBrowser.setAttribute("messagemanagergroup", "browsers");
+  const userContextId =
+    aParams?.userContextId ||
+    (aParams?.openerOriginAttributes && "userContextId" in aParams.openerOriginAttributes
+      ? aParams.openerOriginAttributes.userContextId
+      : 0);
+  if (userContextId > 0) {
+    tmpBrowser.setAttribute("usercontextid", String(userContextId));
+  }
+  if (aParams?.openWindowInfo) {
+    tmpBrowser.openWindowInfo = aParams.openWindowInfo;
+  }
+  tmpBrowser.style.cssText =
+    "position:fixed;left:0;top:0;width:1024px;height:720px;border:0;opacity:0;pointer-events:none;";
+  document.documentElement.appendChild(tmpBrowser);
+
+  if (!aSkipLoad && aURI && aURI.spec && aURI.spec !== "about:blank") {
+    try {
+      tmpBrowser.loadURI(aURI, {
+        triggeringPrincipal:
+          aParams?.triggeringPrincipal ||
+          Services.scriptSecurityManager.getSystemPrincipal(),
+        referrerInfo: aParams?.referrerInfo || null,
+        policyContainer: aParams?.policyContainer || null,
+      });
+    } catch (e) {}
+  }
+
+  pendingAdoptedBrowsers.set(id, tmpBrowser);
+  const isPrivate = Boolean(
+    aParams?.isPrivate || aParams?.openWindowInfo?.originAttributes?.privateBrowsingId > 0
+  );
+  const active = aWhere !== Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_BACKGROUND;
+  sendEvent({
+    event: "open_tab_requested",
+    url: aURI?.spec || "about:blank",
+    active,
+    private_mode: isPrivate,
+    user_context_id: Number(userContextId) || 0,
+    pending_browser_id: id,
+  });
+
+  setTimeout(() => {
+    const orphan = pendingAdoptedBrowsers.get(id);
+    if (orphan) {
+      pendingAdoptedBrowsers.delete(id);
+      try {
+        orphan.remove();
+      } catch (e) {}
+    }
+  }, 5000);
+  return tmpBrowser;
+};
+
+window.takeAdoptedPopupBrowser = function (id) {
+  const b = pendingAdoptedBrowsers.get(id) || null;
+  if (b) {
+    pendingAdoptedBrowsers.delete(id);
+  }
+  return b;
 };
 
 window.registerSessionController = function (sessionId, controller) {
@@ -1065,6 +1723,7 @@ window.addEventListener(
       }
       Services.obs.addObserver(commandObserver, "aether-gecko-command");
       Services.obs.addObserver(adblockObserver, "http-on-modify-request");
+      publishAdblockSharedData();
       Services.obs.addObserver(extensionOpenUrlObserver, "aether-extension-open-url");
       Services.obs.addObserver(extensionPopupObserver, "aether-extension-open-popup");
       Services.obs.addObserver(permissionPromptObserver, "aether-permission-prompt");

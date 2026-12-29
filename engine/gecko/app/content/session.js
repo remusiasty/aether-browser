@@ -140,6 +140,127 @@ window.addEventListener(
     browser.style.backgroundColor = themeBg;
     document.documentElement.appendChild(browser);
 
+    const hostWin = Services.wm.getMostRecentWindow("aether:gecko-host");
+    let adoptedPopup = false;
+    if (init.adopted_browser_id && hostWin?.takeAdoptedPopupBrowser) {
+      const pendingBrowser = hostWin.takeAdoptedPopupBrowser(init.adopted_browser_id);
+      if (pendingBrowser) {
+        try {
+          browser.swapDocShells(pendingBrowser);
+          adoptedPopup = true;
+        } catch (e) {
+          dump("AETHER swapDocShells error: " + e + "\n");
+        }
+        try {
+          pendingBrowser.remove();
+        } catch (e) {}
+      }
+    }
+
+    if (!init.is_extension_popup && !init.is_devtools) {
+      window.browserDOMWindow = {
+        QueryInterface: ChromeUtils.generateQI(["nsIBrowserDOMWindow"]),
+        isTabContentWindow(aWindow) {
+          return aWindow === browser.contentWindow;
+        },
+        canClose() {
+          return true;
+        },
+        get tabCount() {
+          return 1;
+        },
+        openURI(aURI, aOpenWindowInfo, aWhere, aFlags, aTriggeringPrincipal, aPolicyContainer) {
+          if (aWhere === Ci.nsIBrowserDOMWindow.OPEN_CURRENTWINDOW) {
+            if (aURI) {
+              try {
+                browser.loadURI(aURI, {
+                  triggeringPrincipal:
+                    aTriggeringPrincipal || Services.scriptSecurityManager.getSystemPrincipal(),
+                  policyContainer: aPolicyContainer || null,
+                });
+              } catch (e) {}
+            }
+            return browser.browsingContext;
+          }
+          if (hostWin?.createAdoptedPopupBrowser) {
+            const b = hostWin.createAdoptedPopupBrowser(
+              aURI,
+              {
+                openWindowInfo: aOpenWindowInfo,
+                triggeringPrincipal: aTriggeringPrincipal,
+                policyContainer: aPolicyContainer,
+                isPrivate: Boolean(init.private_mode),
+                userContextId: Number(init.user_context_id || 0),
+              },
+              aWhere,
+              aFlags,
+              false
+            );
+            return b?.browsingContext || null;
+          }
+          return null;
+        },
+        createContentWindow(
+          aURI,
+          aOpenWindowInfo,
+          aWhere,
+          aFlags,
+          aTriggeringPrincipal,
+          aPolicyContainer
+        ) {
+          if (aWhere === Ci.nsIBrowserDOMWindow.OPEN_CURRENTWINDOW) {
+            return browser.browsingContext;
+          }
+          if (hostWin?.createAdoptedPopupBrowser) {
+            const b = hostWin.createAdoptedPopupBrowser(
+              aURI,
+              {
+                openWindowInfo: aOpenWindowInfo,
+                triggeringPrincipal: aTriggeringPrincipal,
+                policyContainer: aPolicyContainer,
+                isPrivate: Boolean(init.private_mode),
+                userContextId: Number(init.user_context_id || 0),
+              },
+              aWhere,
+              aFlags,
+              true
+            );
+            return b?.browsingContext || null;
+          }
+          return null;
+        },
+        openURIInFrame(aURI, aParams, aWhere, aFlags) {
+          if (aWhere === Ci.nsIBrowserDOMWindow.OPEN_CURRENTWINDOW) {
+            if (aURI) {
+              try {
+                browser.loadURI(aURI, {
+                  triggeringPrincipal:
+                    aParams?.triggeringPrincipal ||
+                    Services.scriptSecurityManager.getSystemPrincipal(),
+                  referrerInfo: aParams?.referrerInfo || null,
+                  policyContainer: aParams?.policyContainer || null,
+                });
+              } catch (e) {}
+            }
+            return browser;
+          }
+          if (hostWin?.createAdoptedPopupBrowser) {
+            return hostWin.createAdoptedPopupBrowser(aURI, aParams, aWhere, aFlags, false);
+          }
+          return null;
+        },
+        createContentWindowInFrame(aURI, aParams, aWhere, aFlags) {
+          if (aWhere === Ci.nsIBrowserDOMWindow.OPEN_CURRENTWINDOW) {
+            return browser;
+          }
+          if (hostWin?.createAdoptedPopupBrowser) {
+            return hostWin.createAdoptedPopupBrowser(aURI, aParams, aWhere, aFlags, true);
+          }
+          return null;
+        },
+      };
+    }
+
     const initExtensionPopupBrowser = () => {
       try {
         if (extParent?.apiManager) {
@@ -198,13 +319,15 @@ window.addEventListener(
       }
     }
 
-    browser.preserveLayers(true);
-    browser.docShellIsActive = true;
+    const isInitiallyActive = init.active !== false;
+    browser.preserveLayers(isInitiallyActive);
+    browser.docShellIsActive = isInitiallyActive;
 
     window.browser = browser;
     window.isAetherExtensionPopup = Boolean(init.is_extension_popup);
     window.tab = {
       id: window.docShell.outerWindowID,
+      closing: false,
       window,
       ownerGlobal: window,
       documentGlobal: window,
@@ -215,6 +338,17 @@ window.addEventListener(
       },
       get userContextId() {
         return Number(browser.getAttribute("usercontextid") || 0);
+      },
+    };
+    window.gBrowser = {
+      browsers: [browser],
+      selectedBrowser: browser,
+      selectedTab: window.tab,
+      getTabForBrowser(b) {
+        return b === browser ? window.tab : null;
+      },
+      getBrowserContainer() {
+        return document.documentElement;
       },
     };
     if (!init.is_extension_popup) {
@@ -243,14 +377,24 @@ window.addEventListener(
       "resource://gre/modules/NetUtil.sys.mjs"
     );
 
-    let lastFaviconUrl = "";
-    const pushFaviconPng = async (iconUrl) => {
-      if (!iconUrl || iconUrl === lastFaviconUrl) {
+    let lastFaviconKey = "";
+    const pushFaviconPng = async (rawData) => {
+      let candidates = [];
+      try {
+        const parsed = JSON.parse(String(rawData || ""));
+        if (Array.isArray(parsed)) {
+          candidates = parsed.filter((u) => typeof u === "string" && u.length > 0);
+        }
+      } catch (_e) {}
+      if (candidates.length === 0 && rawData) {
+        candidates = [String(rawData)];
+      }
+      const key = candidates.join("|");
+      if (!key || key === lastFaviconKey) {
         return;
       }
-      lastFaviconUrl = iconUrl;
-      try {
-        const bytes = await new Promise((resolve, reject) => {
+      const fetchIconBytes = (iconUrl) =>
+        new Promise((resolve, reject) => {
           NetUtil.asyncFetch(
             {
               uri: iconUrl,
@@ -281,29 +425,57 @@ window.addEventListener(
             }
           );
         });
-        if (!bytes || bytes.length === 0) {
+
+      const decodeDrawable = async (bytes, iconUrl) => {
+        const isSvg =
+          iconUrl.toLowerCase().includes(".svg") ||
+          iconUrl.startsWith("data:image/svg+xml");
+        const blob = new Blob([bytes], isSvg ? { type: "image/svg+xml" } : {});
+        if (!isSvg) {
+          try {
+            return await createImageBitmap(blob);
+          } catch (_e) {}
+        }
+        const objUrl = URL.createObjectURL(blob);
+        try {
+          const img = document.createElementNS("http://www.w3.org/1999/xhtml", "img");
+          await new Promise((res, rej) => {
+            img.onload = () => res();
+            img.onerror = () => rej(new Error("Image decode failed"));
+            img.src = objUrl;
+          });
+          return img;
+        } finally {
+          URL.revokeObjectURL(objUrl);
+        }
+      };
+
+      for (const iconUrl of candidates) {
+        try {
+          const bytes = await fetchIconBytes(iconUrl);
+          if (!bytes || bytes.length === 0) {
+            continue;
+          }
+          const drawable = await decodeDrawable(bytes, iconUrl);
+          const canvas = new OffscreenCanvas(32, 32);
+          const ctx2d = canvas.getContext("2d");
+          ctx2d.clearRect(0, 0, 32, 32);
+          ctx2d.drawImage(drawable, 0, 0, 32, 32);
+          drawable.close?.();
+          const pngBlob = await canvas.convertToBlob({ type: "image/png" });
+          const outBytes = new Uint8Array(await pngBlob.arrayBuffer());
+          let bin = "";
+          for (let i = 0; i < outBytes.length; i++) {
+            bin += String.fromCharCode(outBytes[i]);
+          }
+          lastFaviconKey = key;
+          sendEvent(aetherHost, {
+            event: "favicon_changed",
+            session_id: sessionId,
+            png_base64: btoa(bin),
+          });
           return;
-        }
-        const blob = new Blob([bytes]);
-        const bitmap = await createImageBitmap(blob);
-        const canvas = new OffscreenCanvas(32, 32);
-        const ctx2d = canvas.getContext("2d");
-        ctx2d.clearRect(0, 0, 32, 32);
-        ctx2d.drawImage(bitmap, 0, 0, 32, 32);
-        bitmap.close?.();
-        const pngBlob = await canvas.convertToBlob({ type: "image/png" });
-        const outBytes = new Uint8Array(await pngBlob.arrayBuffer());
-        let bin = "";
-        for (let i = 0; i < outBytes.length; i++) {
-          bin += String.fromCharCode(outBytes[i]);
-        }
-        sendEvent(aetherHost, {
-          event: "favicon_changed",
-          session_id: sessionId,
-          png_base64: btoa(bin),
-        });
-      } catch (e) {
-        dump("AETHER pushFaviconPng error: " + e + "\n");
+        } catch (_e) {}
       }
     };
 
@@ -325,11 +497,24 @@ window.addEventListener(
         }
       },
     };
+    const hoverUrlObserver = {
+      observe(subject, topic, data) {
+        if (topic === "aether-hover-url" && subject === browser) {
+          sendEvent(aetherHost, {
+            event: "hover_url_changed",
+            session_id: sessionId,
+            url: String(data || ""),
+          });
+        }
+      },
+    };
+    let lastContextDomRef = null;
     const contextMenuObserver = {
       observe(subject, topic, data) {
         if (topic === "aether-context-menu" && subject === browser) {
           try {
             const payload = JSON.parse(String(data || "{}"));
+            lastContextDomRef = payload.domReference || null;
             sendEvent(aetherHost, {
               event: "context_menu_requested",
               session_id: sessionId,
@@ -346,6 +531,7 @@ window.addEventListener(
     };
     Services.obs.addObserver(faviconObserver, "aether-favicon-url");
     Services.obs.addObserver(cursorObserver, "aether-cursor-changed");
+    Services.obs.addObserver(hoverUrlObserver, "aether-hover-url");
     Services.obs.addObserver(contextMenuObserver, "aether-context-menu");
 
     const formatTlsProtocol = (protoVal) => {
@@ -430,6 +616,11 @@ window.addEventListener(
         if (!webProgress.isTopLevel || !location) {
           return;
         }
+        sendEvent(aetherHost, {
+          event: "hover_url_changed",
+          session_id: sessionId,
+          url: "",
+        });
         sendEvent(aetherHost, {
           event: "location_changed",
           session_id: sessionId,
@@ -562,15 +753,30 @@ window.addEventListener(
             window.resizeTo(nw, nh);
             aetherHost.resizeSession(sessionId, nw, nh);
             if (cmd.scale_factor && Number.isFinite(cmd.scale_factor) && cmd.scale_factor > 0.25) {
+              controller._dpiScale = cmd.scale_factor;
               try {
-                browser.fullZoom = cmd.scale_factor;
+                browser.fullZoom = (controller._pageZoom || 1.0) * controller._dpiScale;
+              } catch (e) {}
+            }
+            break;
+          }
+          case "set_zoom": {
+            const z = Number(cmd.zoom || 1.0);
+            if (Number.isFinite(z) && z >= 0.25 && z <= 4.0) {
+              controller._pageZoom = z;
+              try {
+                browser.fullZoom = z * (controller._dpiScale || 1.0);
               } catch (e) {}
             }
             break;
           }
           case "set_active":
+            browser.preserveLayers(!!cmd.active);
             browser.docShellIsActive = !!cmd.active;
             if (cmd.active) {
+              try {
+                window.focus();
+              } catch (e) {}
               browser.focus();
               if (!init.is_extension_popup) {
                 Services.obs.notifyObservers(window, "aether-window-active");
@@ -666,13 +872,112 @@ window.addEventListener(
             } catch (e) {}
             break;
           }
+          case "find_in_page": {
+            try {
+              const finder = browser.finder;
+              if (!finder) {
+                break;
+              }
+              if (!controller._findListener) {
+                controller._lastFindQuery = "";
+                controller._lastFindTotal = 0;
+                controller._lastFindCurrent = 0;
+                controller._findListener = {
+                  onFindResult(res) {
+                    const found =
+                      res.result !== Ci.nsITypeAheadFind.FIND_NOTFOUND;
+                    const wrapped =
+                      res.result === Ci.nsITypeAheadFind.FIND_WRAPPED;
+                    sendEvent(aetherHost, {
+                      event: "find_result",
+                      session_id: sessionId,
+                      query: controller._lastFindQuery || "",
+                      current: found ? Math.max(1, controller._lastFindCurrent) : 0,
+                      total: controller._lastFindTotal,
+                      found,
+                      wrapped,
+                    });
+                  },
+                  onMatchesCountResult(res) {
+                    controller._lastFindTotal = Number(res.total || 0);
+                    controller._lastFindCurrent = Number(res.current || 0);
+                    sendEvent(aetherHost, {
+                      event: "find_result",
+                      session_id: sessionId,
+                      query: controller._lastFindQuery || "",
+                      current: controller._lastFindCurrent,
+                      total: controller._lastFindTotal,
+                      found: controller._lastFindTotal > 0,
+                      wrapped: false,
+                    });
+                  },
+                  onCurrentSelection() {},
+                  onHighlightFinished() {},
+                };
+                finder.addResultListener(controller._findListener);
+              }
+              const q = String(cmd.query || "");
+              if (!q) {
+                controller._lastFindQuery = "";
+                controller._lastFindTotal = 0;
+                controller._lastFindCurrent = 0;
+                finder.removeSelection();
+                finder.highlight(false);
+                sendEvent(aetherHost, {
+                  event: "find_result",
+                  session_id: sessionId,
+                  query: "",
+                  current: 0,
+                  total: 0,
+                  found: false,
+                  wrapped: false,
+                });
+                break;
+              }
+              const isRepeat = !!cmd.find_next && controller._lastFindQuery === q;
+              controller._lastFindQuery = q;
+              finder.caseSensitive = !!cmd.case_sensitive;
+              if (isRepeat) {
+                finder.findAgain(q, !!cmd.backwards, false, false);
+              } else {
+                finder.fastFind(q, false, false);
+              }
+              finder.highlight(true, q);
+              finder.requestMatchesCount(q, {
+                findPrevious: !!cmd.backwards,
+                linksOnly: false,
+              });
+            } catch (e) {}
+            break;
+          }
+          case "close_find_in_page": {
+            try {
+              if (browser.finder) {
+                browser.finder.removeSelection();
+                browser.finder.highlight(false);
+              }
+            } catch (e) {}
+            break;
+          }
         }
+      },
+      getBrowser() {
+        return browser;
+      },
+      getLastContextDomRef() {
+        return lastContextDomRef;
       },
       destroy() {
         Services.obs.notifyObservers(window, "aether-window-closed");
         try {
+          if (controller._findListener && browser.finder) {
+            browser.finder.removeResultListener(controller._findListener);
+          }
+        } catch (e) {}
+        try {
           Services.obs.removeObserver(faviconObserver, "aether-favicon-url");
           Services.obs.removeObserver(cursorObserver, "aether-cursor-changed");
+          Services.obs.removeObserver(hoverUrlObserver, "aether-hover-url");
           Services.obs.removeObserver(contextMenuObserver, "aether-context-menu");
         } catch (e) {}
         try {
@@ -682,12 +987,25 @@ window.addEventListener(
       },
     };
 
-    const hostWin = Services.wm.getMostRecentWindow("aether:gecko-host");
     if (hostWin && hostWin.registerSessionController) {
       hostWin.registerSessionController(sessionId, controller);
     }
 
-    if (init.initial_url) {
+    if (adoptedPopup) {
+      const curSpec = browser.currentURI?.spec || "";
+      if (curSpec && !isBlankOrSystem(curSpec)) {
+        sendEvent(aetherHost, {
+          event: "location_changed",
+          session_id: sessionId,
+          url: curSpec,
+          can_go_back: browser.canGoBack,
+          can_go_forward: browser.canGoForward,
+          is_secure: browser.currentURI?.schemeIs("https") || false,
+        });
+        emitSecurityDetails(curSpec);
+        emitTitle();
+      }
+    } else if (init.initial_url) {
       const startLoad = () => {
         try {
           const principal =
@@ -719,7 +1037,16 @@ window.addEventListener(
       }
     }
 
-    browser.focus();
+    if (init.active !== false) {
+      try {
+        window.focus();
+      } catch (e) {}
+      browser.focus();
+    } else {
+      try {
+        hostWin?.restoreActiveForegroundFocus?.();
+      } catch (e) {}
+    }
   },
   { once: true }
 );

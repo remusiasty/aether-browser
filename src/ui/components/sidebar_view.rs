@@ -3,14 +3,15 @@ use crate::browser::navigation::build_omnibox_suggestions_with_aliases;
 use crate::config::{SidebarConfig, SidebarSection};
 use crate::core::{AppCommand, AppState, SettingsAnchor};
 use crate::storage::DownloadStatus;
-use crate::ui::appearance::parse_hex_color;
+use crate::ui::appearance::{
+    lookup_favicon_for_session_or_url, parse_hex_color, resolve_container_visual,
+};
 use crate::ui::downloads_pill::{download_progress_and_label, file_icon_for_name};
 use crate::ui::navigation::{AdblockPopupInfo, render_adblock_popup, suggestion_icon};
 use crate::ui::site_popup::render_site_privacy_popup;
-use rust_glass::animation::Tuning;
 use rust_glass::context::Cursor;
 use rust_glass::input::Key;
-use rust_glass::material::{Corner, Glass};
+use rust_glass::material::Corner;
 use rust_glass::paint::ImageId;
 use rust_glass::prelude::*;
 use rust_glass::widgets::menu::{MenuItem, context_menu};
@@ -22,6 +23,7 @@ pub struct SidebarProps<'a> {
     pub rect: Rect,
     pub state: &'a AppState,
     pub tab_favicons: &'a HashMap<String, ImageId>,
+    pub host_favicons: &'a HashMap<String, ImageId>,
     /// Closing tab visual entries: `(id, title, workspace_id, group_id, progress_0_to_1)`.
     pub closing_tabs: &'a [(String, String, String, Option<String>, f32)],
     pub show_top_chrome: bool,
@@ -45,6 +47,14 @@ struct SidebarHeaderAnchors {
 #[derive(Clone, Default)]
 struct GroupRenameState {
     group_id: Option<String>,
+    draft: String,
+    needs_focus: bool,
+    saw_focus: bool,
+}
+
+#[derive(Clone, Default)]
+struct WorkspaceRenameState {
+    workspace_id: Option<String>,
     draft: String,
     needs_focus: bool,
     saw_focus: bool,
@@ -115,10 +125,10 @@ pub fn render_sidebar(
                     render_tabs_section(ui, &props, &mut output);
                 }
                 SidebarSection::Bookmarks => {
-                    render_bookmarks_section(ui, state, &mut output);
+                    render_bookmarks_section(ui, &props, &mut output);
                 }
                 SidebarSection::History => {
-                    render_history_section(ui, state, &mut output);
+                    render_history_section(ui, &props, &mut output);
                 }
                 SidebarSection::Downloads => {
                     render_downloads_section(ui, state, &mut output);
@@ -126,7 +136,7 @@ pub fn render_sidebar(
                 SidebarSection::WebPanels => {
                     render_panels_section(
                         ui,
-                        state,
+                        &props,
                         inputs.panel_name_input,
                         inputs.panel_url_input,
                         &mut output,
@@ -134,23 +144,19 @@ pub fn render_sidebar(
                 }
             }
 
-            // Right-edge resize handle inset 24px from rounded corners.
+            // Right-edge resize handle inset 24px from rounded corners (strictly on the seam, no viewport bleed).
             let resize_rect = Rect {
                 min: vec2(
-                    (props.rect.max.x - 6.0).max(props.rect.min.x),
+                    (props.rect.max.x - 4.0).max(props.rect.min.x),
                     props.rect.min.y + 24.0,
                 ),
-                max: vec2(props.rect.max.x + 3.0, props.rect.max.y - 24.0),
+                max: vec2(props.rect.max.x + 2.0, props.rect.max.y - 24.0),
             };
             let resize_id = Id::new("aether-sidebar-resize-handle");
             let grab_offset_id = Id::new("aether-sidebar-resize-grab-offset");
-            let resize_resp = ui.ctx.interact(
-                resize_id,
-                resize_rect,
-                resize_rect.expand2(vec2(6.0, 0.0)),
-                ui.layer,
-                Sense::Drag,
-            );
+            let resize_resp =
+                ui.ctx
+                    .interact(resize_id, resize_rect, resize_rect, ui.layer, Sense::Drag);
             if resize_resp.pressed
                 && let Some(ptr) = ui.ctx.input.pointer
             {
@@ -180,10 +186,17 @@ pub fn render_sidebar(
             }
         });
 
-    if anchors.url_focused
-        && !inputs.url_input.trim().is_empty()
-        && let Some(u_rect) = anchors.url_rect
+    // Sidebar omnibox dropdown overlay when sidebar URL bar is focused or pointer hovers dropdown.
+    let sb_drop_prev: Option<Rect> = ctx.get(Id::new("aether-sb-drop-rect"));
+    let sb_drop_hot =
+        sb_drop_prev.is_some_and(|r| ctx.input.pointer.is_some_and(|p| r.contains(p)));
+    if !(anchors.url_focused || sb_drop_hot)
+        || !state.config.browser.search_autocomplete_enabled
+        || inputs.url_input.trim().is_empty()
     {
+        ctx.set(Id::new("aether-sb-drop-rect"), None::<Rect>);
+    } else if let Some(u_rect) = anchors.url_rect {
+        let mut sb_sug_idx: usize = ctx.get(Id::new("aether-sidebar-sug-idx"));
         let suggestions = build_omnibox_suggestions_with_aliases(
             inputs.url_input,
             &state.config.browser,
@@ -192,9 +205,19 @@ pub fn render_sidebar(
             &state.history,
             state.search_index_active,
         );
+        if !suggestions.is_empty() {
+            sb_sug_idx = sb_sug_idx.min(suggestions.len() - 1);
+        } else {
+            sb_sug_idx = 0;
+        }
         if let Some(first_comp) = suggestions
-            .iter()
-            .find_map(|s| s.inline_completion.as_ref())
+            .get(sb_sug_idx)
+            .and_then(|s| s.inline_completion.as_ref())
+            .or_else(|| {
+                suggestions
+                    .iter()
+                    .find_map(|s| s.inline_completion.as_ref())
+            })
             && ctx.input.take_key(Key::Tab)
         {
             *inputs.url_input = first_comp.clone();
@@ -206,7 +229,15 @@ pub fn render_sidebar(
                 vec2(u_rect.min.x, u_rect.max.y + 6.0),
                 vec2(u_rect.width().max(260.0), drop_h),
             );
+            ctx.set(Id::new("aether-sb-drop-rect"), Some(drop_rect));
             output.blocked_rects.push(drop_rect);
+            let sb_prev_ptr_mem = Id::new("aether-sb-sug-prev-ptr");
+            let sb_prev_ptr: Option<Vec2> = ctx.get(sb_prev_ptr_mem);
+            let sb_cur_ptr = ctx.input.pointer;
+            let ptr_moved = sb_cur_ptr.is_some() && sb_cur_ptr != sb_prev_ptr;
+            if ptr_moved {
+                ctx.set(sb_prev_ptr_mem, sb_cur_ptr);
+            }
             Panel::new("aether-sidebar-omnibox-dropdown", drop_rect)
                 .corner(Corner::Radius(14.0))
                 .padding(6.0)
@@ -214,29 +245,49 @@ pub fn render_sidebar(
                 .show(ctx, |ui| {
                     let dark = ui.surface.darkness() > 0.5;
                     let scrim = if dark {
-                        Color::rgba(0.075, 0.085, 0.115, 0.86)
+                        Color::rgba(0.075, 0.085, 0.115, 0.88)
                     } else {
-                        Color::rgba(0.95, 0.96, 0.98, 0.92)
+                        Color::rgba(0.95, 0.96, 0.98, 0.94)
                     };
                     ui.painter().fill(drop_rect, Corner::Radius(14.0), scrim);
-                    ui.spacing = 3.0;
-                    let sb_sug_idx: usize = ui.ctx.get(Id::new("aether-sidebar-sug-idx"));
+                    ui.spacing = 4.0;
                     for (i, sug) in suggestions.iter().enumerate() {
                         let row_r = ui.allocate(vec2(ui.available_width(), 34.0));
                         let resp = ui.interact(Id::new(("sb-sug", i)), row_r, Sense::Click);
                         if resp.hovered {
                             ui.ctx.cursor = Cursor::Pointer;
+                            if ptr_moved {
+                                sb_sug_idx = i;
+                                ui.ctx.set(Id::new("aether-sidebar-sug-idx"), i);
+                            }
                         }
+                        let (sug_icon, sug_col, title_str) = if let Some(cid) = sug.container_id {
+                            let vis = resolve_container_visual(&state.config.containers, cid);
+                            let tag = if vis.emoji.trim().is_empty() {
+                                vis.name
+                            } else {
+                                format!("{} {}", vis.emoji.trim(), vis.name)
+                            };
+                            (
+                                vis.icon,
+                                vis.color.ensure_contrast_on(dark),
+                                format!("[{}] {}", tag, sug.title),
+                            )
+                        } else {
+                            (
+                                suggestion_icon(sug.kind),
+                                ui.ctx.theme.accent.ensure_contrast_on(dark),
+                                sug.title.clone(),
+                            )
+                        };
                         let tw = (row_r.width() - 30.0).max(40.0);
                         let t_l = ui.layout_text(
-                            &sug.title,
+                            &title_str,
                             &TextStyle::new(11.5).weight(Weight::Medium).truncate(tw),
                         );
                         let s_l = ui.layout_text(&sug.subtitle, &TextStyle::new(9.5).truncate(tw));
                         let block_h = t_l.size.y + 1.0 + s_l.size.y;
                         let top_y = row_r.center().y - block_h * 0.5;
-                        let dark = ui.surface.darkness() > 0.5;
-                        let accent = ui.ctx.theme.accent.ensure_contrast_on(dark);
                         let fill = if i == sb_sug_idx {
                             ui.ctx.theme.accent.alpha(if dark { 0.22 } else { 0.14 })
                         } else if resp.hovered {
@@ -246,15 +297,27 @@ pub fn render_sidebar(
                         };
                         let text_col = ui.surface.text_color();
                         let sec_col = ui.surface.secondary_color();
+                        let sug_fav = lookup_favicon_for_session_or_url(
+                            None,
+                            &sug.target_input,
+                            props.tab_favicons,
+                            props.host_favicons,
+                        );
                         {
                             let mut p = ui.painter();
                             p.fill(row_r, Corner::Radius(8.0), fill);
-                            p.icon(
-                                vec2(row_r.min.x + 12.0, row_r.center().y),
-                                12.0,
-                                suggestion_icon(sug.kind),
-                                accent,
-                            );
+                            let ic = vec2(row_r.min.x + 12.0, row_r.center().y);
+                            if let Some(fav_img) = sug_fav {
+                                p.image(
+                                    Rect::from_center_size(ic, Vec2::splat(13.0)),
+                                    Corner::Radius(3.5),
+                                    fav_img,
+                                    rect(0.0, 0.0, 1.0, 1.0),
+                                    Color::WHITE,
+                                );
+                            } else {
+                                p.icon(ic, 12.0, sug_icon, sug_col);
+                            }
                             p.text(vec2(row_r.min.x + 25.0, top_y), &t_l, text_col);
                             p.text(
                                 vec2(row_r.min.x + 25.0, top_y + t_l.size.y + 1.0),
@@ -264,9 +327,17 @@ pub fn render_sidebar(
                         }
                         if resp.clicked {
                             *inputs.url_input = sug.target_input.clone();
-                            output.commands.push(AppCommand::NavigateActive {
-                                input: sug.target_input.clone(),
-                            });
+                            if let Some(cid) = sug.container_id {
+                                output.commands.push(AppCommand::OpenBookmark {
+                                    url: sug.target_input.clone(),
+                                    container_id: cid,
+                                });
+                            } else {
+                                output.commands.push(AppCommand::NavigateActive {
+                                    input: sug.target_input.clone(),
+                                });
+                            }
+                            ui.ctx.set(Id::new("aether-sb-drop-rect"), None::<Rect>);
                             ui.ctx.set_focus(None);
                         }
                     }
@@ -291,12 +362,16 @@ pub fn render_sidebar(
     }
 
     if let Some(anchor) = anchors.shield {
+        let active_host = state.active_host();
         let open = render_adblock_popup(
             ctx,
             anchor,
             AdblockPopupInfo {
                 id_source: "aether-sidebar-adblock-popup",
                 adblock_enabled: state.config.privacy.adblock_enabled,
+                spoof_enabled: state.config.privacy.adblock_spoof_enabled,
+                active_host: active_host.as_deref(),
+                site_paused: state.is_active_site_adblock_paused(),
                 blocked_ads_count: state.blocked_ads_count,
                 rule_count: props.adblock_rule_count,
                 custom_rule_count: state.config.privacy.custom_adblock_rules.len(),
@@ -315,7 +390,12 @@ pub fn render_sidebar(
     {
         let ghost_w = drag_r.width().clamp(160.0, 260.0);
         let ghost_r = Rect::from_min_size(drag_r.min, vec2(ghost_w, 34.0));
-        let fav = props.tab_favicons.get(&tab.id).copied();
+        let fav = lookup_favicon_for_session_or_url(
+            Some(&tab.id),
+            &tab.url,
+            props.tab_favicons,
+            props.host_favicons,
+        );
         let tab_title = tab.title.clone();
         Panel::new("aether-tab-drag-ghost", ghost_r)
             .corner(Corner::Radius(11.0))
@@ -444,6 +524,24 @@ fn render_sidebar_main_menu_popup(
             });
         }
         ui.separator();
+        if ui
+            .add(MenuItem::new("Find in Page (Ctrl+F)").icon(Icon::Search))
+            .clicked
+        {
+            ui.ctx.set_popup(id, false);
+            commands.push(AppCommand::OpenFindBar);
+        }
+        if ui
+            .add(MenuItem::new("Developer Tools (F12)").icon(Icon::Sliders))
+            .clicked
+        {
+            ui.ctx.set_popup(id, false);
+            commands.push(AppCommand::OpenDevTools {
+                tool_id: "inspector".to_owned(),
+                inspect_element: false,
+            });
+        }
+        ui.separator();
         if ui.add(MenuItem::new("Settings").icon(Icon::Gear)).clicked {
             ui.ctx.set_popup(id, false);
             commands.push(AppCommand::OpenSettingsPage { flags: false });
@@ -504,7 +602,7 @@ fn render_sidebar_header(
     let top_row_rect = ui.allocate(vec2(ui.available_width(), 27.0));
     let btn_sz = ((top_row_rect.width() - 24.0) / 7.0).clamp(22.0, 27.0);
     ui.row_in_rect("sb-top-actions", top_row_rect, |ui| {
-        ui.spacing = 3.0;
+        ui.spacing = 4.0;
         let menu_open = popup_shown(ui.ctx, Id::new("aether-sidebar-main-menu"));
         let menu_resp = bordered_icon_button(
             ui,
@@ -630,7 +728,20 @@ fn render_sidebar_header(
         sug_idx = 0;
         ui.ctx.set(sug_prev_q_mem, url_input.clone());
     }
-    let pre_suggestions = if was_focused && !url_input.trim().is_empty() {
+    let prev_q_mem = Id::new("aether-sb-sug-prev-q");
+    let prev_q: String = ui.ctx.get(prev_q_mem);
+    if *url_input != prev_q {
+        sug_idx = 0;
+        ui.ctx.set(prev_q_mem, url_input.clone());
+    }
+    let pre_suggestions = if (was_focused
+        || ui
+            .ctx
+            .get::<Option<Rect>>(Id::new("aether-sb-drop-rect"))
+            .is_some_and(|r| ui.ctx.input.pointer.is_some_and(|p| r.contains(p))))
+        && state.config.browser.search_autocomplete_enabled
+        && !url_input.trim().is_empty()
+    {
         build_omnibox_suggestions_with_aliases(
             url_input,
             &state.config.browser,
@@ -671,8 +782,10 @@ fn render_sidebar_header(
         Icon::Gear
     } else if url_unverified {
         Icon::Warning
-    } else if active_container.is_some_and(|c| c.id > 0) {
-        Icon::User
+    } else if let Some(c) = active_container
+        && c.id > 0
+    {
+        resolve_container_visual(&state.config.containers, c.id).icon
     } else if active_secure {
         Icon::Lock
     } else {
@@ -790,13 +903,25 @@ fn render_sidebar_header(
         focus_and_select_all(ui.ctx, uid, url_input.len());
     }
     if (url_focused_now || was_focused) && ui.ctx.input.take_key(Key::Enter) {
-        let target = pre_suggestions
-            .get(sug_idx)
-            .map(|s| s.target_input.clone())
-            .unwrap_or_else(|| url_input.clone());
-        output
-            .commands
-            .push(AppCommand::NavigateActive { input: target });
+        if let Some(chosen) = pre_suggestions.get(sug_idx) {
+            *url_input = chosen.target_input.clone();
+            if let Some(cid) = chosen.container_id {
+                output.commands.push(AppCommand::OpenBookmark {
+                    url: chosen.target_input.clone(),
+                    container_id: cid,
+                });
+            } else {
+                output.commands.push(AppCommand::NavigateActive {
+                    input: chosen.target_input.clone(),
+                });
+            }
+        } else {
+            output.commands.push(AppCommand::NavigateActive {
+                input: url_input.clone(),
+            });
+        }
+        ui.ctx.set(focus_mem, false);
+        ui.ctx.set(Id::new("aether-sb-drop-rect"), None::<Rect>);
         ui.ctx.set_focus(None);
     }
     ui.ctx.set(focus_mem, url_focused_now);
@@ -858,115 +983,65 @@ fn render_bottom_utility_bar(
     ui.separator();
     ui.space(4.0);
     let active = state.sidebar.active_section.normalized();
-    let items = [
-        (
-            SidebarSection::Tabs,
-            Icon::Tabs,
-            "Vertical Tabs & Workspaces",
-        ),
-        (SidebarSection::Bookmarks, Icon::Bookmark, "Bookmarks"),
-        (SidebarSection::History, Icon::Clock, "History"),
-        (SidebarSection::Downloads, Icon::Download, "Downloads"),
-        (
-            SidebarSection::WebPanels,
-            Icon::Layers,
-            "Side Web Panels (Gecko)",
-        ),
+    let sections = [
+        SidebarSection::Tabs,
+        SidebarSection::Bookmarks,
+        SidebarSection::History,
+        SidebarSection::Downloads,
+        SidebarSection::WebPanels,
+    ];
+    let labels = ["Tabs", "Bookmarks", "History", "Downloads", "Panels"];
+    let icons = [
+        Icon::Tabs,
+        Icon::Bookmark,
+        Icon::Clock,
+        Icon::Download,
+        Icon::Layers,
+    ];
+    let tips = [
+        "Vertical Tabs & Workspaces",
+        "Bookmarks",
+        "History",
+        "Downloads",
+        "Side Panels",
     ];
 
-    let bar_r = ui.allocate(vec2(ui.available_width(), 36.0));
-    let btn_sz = ((bar_r.width() - 32.0) / 5.0).clamp(26.0, 34.0);
-    let gap = ((bar_r.width() - 20.0 - 5.0 * btn_sz) / 4.0).clamp(3.0, 10.0);
-    let group_w = 5.0 * btn_sz + 4.0 * gap;
-    let start_x = bar_r.center().x - group_w * 0.5;
-    let track_r = Rect::from_min_size(
-        vec2(start_x - 5.0, bar_r.center().y - (btn_sz + 6.0) * 0.5),
-        vec2(group_w + 10.0, btn_sz + 6.0),
+    let mut active_idx = sections.iter().position(|s| *s == active).unwrap_or(0);
+    let seg_w = ui.available_width();
+    let mut cells: Vec<Rect> = Vec::new();
+    let seg_resp = ui.add(
+        Segmented::new(&mut active_idx, &labels)
+            .id(Id::new("aether-sb-nav-segmented"))
+            .icons(&icons)
+            .icon_only()
+            .accent_selected(false)
+            .accent_icon_only(true)
+            .width(seg_w)
+            .out_cells(&mut cells),
     );
-    let active_idx = items.iter().position(|(s, _, _)| *s == active).unwrap_or(0);
-    let target_x = start_x + active_idx as f32 * (btn_sz + gap);
-    let droplet_x = ui.ctx.animate(
-        Id::new("aether-sb-droplet-x"),
-        target_x,
-        Tuning::new(0.24, 0.78),
-    );
-    let dark = ui.surface.darkness() > 0.5;
-    let accent = ui.ctx.theme.accent.ensure_contrast_on(dark);
-    let muted = ui.surface.secondary_color();
-    let text = ui.surface.text_color();
-    let stretch = ((target_x - droplet_x).abs() * 0.24).min(10.0);
-    let droplet_r = Rect::from_min_size(
-        vec2(droplet_x - stretch * 0.5, track_r.min.y + 3.0),
-        vec2(btn_sz + stretch, btn_sz),
-    );
-    let glass_mat = ui
-        .ctx
-        .theme
-        .regular
-        .tinted(accent.alpha(if dark { 0.42 } else { 0.30 }));
-    {
-        let mut p = ui.painter();
-        p.fill(
-            track_r,
-            Corner::Capsule,
-            if dark {
-                Color::white(0.06)
-            } else {
-                Color::black(0.05)
-            },
-        );
-        p.stroke(
-            track_r,
-            Corner::Capsule,
-            1.0,
-            if dark {
-                Color::white(0.14)
-            } else {
-                Color::gray(0.72)
-            },
-        );
-        p.glass(&Glass::new(droplet_r, Corner::Capsule, glass_mat));
-        p.fill(
-            droplet_r,
-            Corner::Capsule,
-            accent.alpha(if dark { 0.22 } else { 0.16 }),
-        );
-        p.stroke(droplet_r, Corner::Capsule, 1.0, accent.alpha(0.68));
+    if seg_resp.changed {
+        let chosen = sections[active_idx];
+        if chosen == SidebarSection::Downloads {
+            output.commands.push(AppCommand::MarkDownloadsSeen);
+        }
+        output
+            .commands
+            .push(AppCommand::SelectSidebarSection(chosen));
     }
 
+    let dark = ui.surface.darkness() > 0.5;
+    let accent = ui.ctx.theme.accent.ensure_contrast_on(dark);
     let mut dl_btn_rect: Option<Rect> = None;
     let mut dl_btn_hovered = false;
     let mut other_sec_interacted = false;
-    for (idx, (sec, icon, tip)) in items.into_iter().enumerate() {
-        let btn_r = Rect::from_min_size(
-            vec2(start_x + idx as f32 * (btn_sz + gap), track_r.min.y + 3.0),
-            Vec2::splat(btn_sz),
-        );
-        let resp = ui.interact(Id::new(("nav-sec", tip)), btn_r, Sense::Click);
-        if resp.hovered {
-            ui.ctx.cursor = Cursor::Pointer;
-        }
-        let selected = active == sec;
-        let fg = if selected {
-            accent
-        } else if resp.hovered {
-            text
-        } else {
-            muted
-        };
-        let hover_fill = ui.surface.strong_fill_color();
-        {
-            let mut p = ui.painter();
-            if resp.hovered && !selected {
-                p.fill(btn_r, Corner::Capsule, hover_fill);
-            }
-            p.icon(btn_r.center(), btn_sz * 0.50, icon, fg);
-        }
-
+    let ptr = ui.ctx.input.pointer;
+    for (idx, cell) in cells.iter().enumerate() {
+        let sec = sections[idx];
+        let hovered = ptr.is_some_and(|p| cell.contains(p));
         if sec == SidebarSection::Downloads {
-            output.downloads_tab_rect = Some(btn_r);
-            dl_btn_rect = Some(btn_r);
-            dl_btn_hovered = resp.hovered;
+            output.downloads_tab_rect = Some(*cell);
+            dl_btn_rect = Some(*cell);
+            dl_btn_hovered = hovered;
             let active_dl_count = state
                 .downloads
                 .iter()
@@ -974,7 +1049,7 @@ fn render_bottom_utility_bar(
                 .count();
             let badge_count = active_dl_count.max(state.unseen_downloads);
             if badge_count > 0 || download_pulse_t > 0.05 {
-                let badge_c = vec2(btn_r.max.x - 3.0, btn_r.min.y + 3.0);
+                let badge_c = vec2(cell.max.x - 7.0, cell.min.y + 6.0);
                 let badge_r = Rect::from_center_size(badge_c, Vec2::splat(13.0));
                 let cnt_layout = (badge_count > 0).then(|| {
                     let cnt = if badge_count > 9 {
@@ -991,26 +1066,18 @@ fn render_bottom_utility_bar(
                 }
                 if download_pulse_t > 0.05 {
                     p.stroke(
-                        btn_r.expand(4.0 * download_pulse_t),
+                        cell.shrink(2.0).expand(3.0 * download_pulse_t),
                         Corner::Capsule,
                         2.0,
                         accent.alpha(0.90 * download_pulse_t),
                     );
                 }
             }
-            if resp.clicked {
-                other_sec_interacted = true;
-                output.commands.push(AppCommand::MarkDownloadsSeen);
-                output.commands.push(AppCommand::SelectSidebarSection(sec));
-            }
-        } else {
-            if resp.hovered || resp.clicked {
-                other_sec_interacted = true;
-            }
-            let resp = resp.on_hover_text(ui, tip);
-            if resp.clicked {
-                output.commands.push(AppCommand::SelectSidebarSection(sec));
-            }
+        } else if hovered {
+            other_sec_interacted = true;
+            let _ = ui
+                .interact(Id::new(("nav-sec-tip", tips[idx])), *cell, Sense::Hover)
+                .on_hover_text(ui, tips[idx]);
         }
     }
 
@@ -1183,11 +1250,67 @@ fn render_bottom_utility_bar(
 
 fn render_workspace_strip(ui: &mut Ui, state: &AppState, output: &mut SidebarOutput) {
     let active_ws = state.config.active_workspace_id.as_str();
+    let ws_rename_id = Id::new("aether-sb-ws-rename");
     ui.horizontal(|ui| {
-        ui.spacing = 4.0;
+        ui.spacing = 6.0;
         for ws in &state.config.workspaces {
             let selected = ws.id == active_ws;
             let ws_col = parse_hex_color(&ws.color_hex).unwrap_or(ui.ctx.theme.accent);
+            let mut rename_st: WorkspaceRenameState = ui.ctx.get(ws_rename_id);
+            if rename_st.workspace_id.as_deref() == Some(ws.id.as_str()) {
+                let edit_w = 104.0f32.min(ui.available_width().max(64.0));
+                let edit_r = ui.allocate(vec2(edit_w, 26.0));
+                let dark = ui.surface.darkness() > 0.5;
+                let bg = if dark {
+                    Color::rgb(0.11, 0.125, 0.16)
+                } else {
+                    Color::WHITE
+                };
+                {
+                    let mut p = ui.painter();
+                    p.fill(edit_r, Corner::Radius(8.0), bg);
+                    p.stroke(edit_r, Corner::Radius(8.0), 1.5, ws_col);
+                }
+                let inner_e = edit_r.shrink2(vec2(6.0, 2.0));
+                let mut eid = None;
+                let mut efocus = false;
+                ui.row_in_rect(("ws-rename-box", ws.id.as_str()), inner_e, |ui| {
+                    let er = ui.add(
+                        TextEdit::new(&mut rename_st.draft)
+                            .frameless()
+                            .hint("Workspace…")
+                            .width(inner_e.width()),
+                    );
+                    eid = Some(er.id);
+                    efocus = er.focused;
+                });
+                if rename_st.needs_focus
+                    && let Some(id_found) = eid
+                {
+                    focus_and_select_all(ui.ctx, id_found, rename_st.draft.len());
+                    rename_st.needs_focus = false;
+                    rename_st.saw_focus = false;
+                } else if efocus {
+                    rename_st.saw_focus = true;
+                }
+                if ui.ctx.input.take_key(Key::Escape) {
+                    ui.ctx.set(ws_rename_id, WorkspaceRenameState::default());
+                } else if ((efocus || rename_st.saw_focus) && ui.ctx.input.take_key(Key::Enter))
+                    || (rename_st.saw_focus && !efocus)
+                {
+                    let trimmed = rename_st.draft.trim().to_owned();
+                    if !trimmed.is_empty() && trimmed != ws.name {
+                        output.commands.push(AppCommand::RenameWorkspace {
+                            workspace_id: ws.id.clone(),
+                            name: trimmed,
+                        });
+                    }
+                    ui.ctx.set(ws_rename_id, WorkspaceRenameState::default());
+                } else {
+                    ui.ctx.set(ws_rename_id, rename_st);
+                }
+                continue;
+            }
             let btn = ui.add(
                 Button::new(&ws.name)
                     .id(Id::new(("ws-pill", ws.id.as_str())))
@@ -1210,15 +1333,15 @@ fn render_workspace_strip(ui: &mut Ui, state: &AppState, output: &mut SidebarOut
                     .clicked
                 {
                     ui.ctx.set_popup(menu_id, false);
-                    let next_name = if ws.name.ends_with('+') {
-                        format!("{} 2", ws.name.trim_end_matches('+').trim())
-                    } else {
-                        format!("{} Space", ws.name)
-                    };
-                    output.commands.push(AppCommand::RenameWorkspace {
-                        workspace_id: ws.id.clone(),
-                        name: next_name,
-                    });
+                    ui.ctx.set(
+                        ws_rename_id,
+                        WorkspaceRenameState {
+                            workspace_id: Some(ws.id.clone()),
+                            draft: ws.name.clone(),
+                            needs_focus: true,
+                            saw_focus: false,
+                        },
+                    );
                 }
                 if ui
                     .add(MenuItem::new("New Tab in Workspace").icon(Icon::Plus))
@@ -1253,9 +1376,9 @@ fn render_workspace_strip(ui: &mut Ui, state: &AppState, output: &mut SidebarOut
                     }
                 }
                 ui.separator();
-                ui.caption("Assigned Profile:");
+                ui.caption("Switch Browser Profile:");
                 for prof in &state.config.profiles {
-                    let prefix = if ws.profile_name == prof.id {
+                    let prefix = if state.profile.name == prof.id {
                         "✓ "
                     } else {
                         ""
@@ -1265,9 +1388,8 @@ fn render_workspace_strip(ui: &mut Ui, state: &AppState, output: &mut SidebarOut
                         .clicked
                     {
                         ui.ctx.set_popup(menu_id, false);
-                        output.commands.push(AppCommand::SetWorkspaceProfile {
-                            workspace_id: ws.id.clone(),
-                            profile_name: prof.id.clone(),
+                        output.commands.push(AppCommand::SwitchProfile {
+                            profile_id: prof.id.clone(),
                         });
                     }
                 }
@@ -1336,25 +1458,74 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
     let regular_tabs: Vec<(usize, &crate::browser::Tab)> =
         ws_tabs.iter().copied().filter(|(_, t)| !t.pinned).collect();
 
-    if !pinned_tabs.is_empty() {
+    if pinned_tabs.is_empty() {
+        if let Some((_drag_idx, dragged_id)) = ui.ctx.dragged::<(usize, String)>() {
+            let drop_r = ui.allocate(vec2(ui.available_width(), 42.0));
+            let hovered = ui.ctx.drag_over::<(usize, String)>(drop_r);
+            let dark = ui.surface.darkness() > 0.5;
+            let accent = ui.ctx.theme.accent.ensure_contrast_on(dark);
+            let text_col = ui.surface.text_color();
+            let fill = if hovered {
+                accent.alpha(if dark { 0.24 } else { 0.16 })
+            } else {
+                accent.alpha(if dark { 0.10 } else { 0.08 })
+            };
+            let stroke = if hovered {
+                accent.alpha(0.95)
+            } else {
+                accent.alpha(0.45)
+            };
+            let lbl = ui.layout_text(
+                "Drop here to pin as Favorite",
+                &TextStyle::new(11.5).weight(Weight::Medium),
+            );
+            {
+                let mut p = ui.painter();
+                p.fill(drop_r, Corner::Radius(11.0), fill);
+                p.stroke(drop_r, Corner::Radius(11.0), 1.4, stroke);
+                p.icon(
+                    vec2(
+                        drop_r.center().x - lbl.size.x * 0.5 - 10.0,
+                        drop_r.center().y,
+                    ),
+                    13.0,
+                    Icon::Pin,
+                    accent,
+                );
+                p.text(
+                    vec2(
+                        drop_r.center().x - lbl.size.x * 0.5 + 8.0,
+                        drop_r.center().y - lbl.size.y * 0.5,
+                    ),
+                    &lbl,
+                    text_col,
+                );
+            }
+            if ui.ctx.take_drop::<(usize, String)>(drop_r).is_some() {
+                output
+                    .commands
+                    .push(AppCommand::TogglePinTab { tab_id: dragged_id });
+            }
+            ui.space(4.0);
+        }
+    } else {
         let shown_pins: Vec<(usize, &crate::browser::Tab)> =
             pinned_tabs.iter().copied().take(12).collect();
-        let cols = match shown_pins.len() {
-            0 | 1 => 1,
-            2 => 2,
-            3 => 3,
-            _ => 4,
-        };
-        ui.spacing = 5.0;
-        for chunk in shown_pins.chunks(cols) {
-            ui.grid(cols, 5.0, |ui, col| {
+        let (row_counts, tile_h) = compute_pin_grid_rows(shown_pins.len(), ui.available_width());
+        let icon_sz = (tile_h * 0.48).clamp(15.0, 22.0);
+        let mut offset = 0usize;
+        ui.spacing = 6.0;
+        for row_cols in row_counts {
+            let chunk = &shown_pins[offset..(offset + row_cols).min(shown_pins.len())];
+            offset += chunk.len();
+            ui.grid(chunk.len().max(1), 6.0, |ui, col| {
                 let Some((idx, tab)) = chunk.get(col).copied() else {
-                    let _ = ui.allocate(vec2(ui.available_width(), 36.0));
+                    let _ = ui.allocate(vec2(ui.available_width(), tile_h));
                     return;
                 };
                 let is_active =
                     idx == state.active_tab_index && state.sidebar.active_web_panel_id.is_none();
-                let tile_r = ui.allocate(vec2(ui.available_width(), 36.0));
+                let tile_r = ui.allocate(vec2(ui.available_width(), tile_h));
                 let tile_id = Id::new(("pin-tab", tab.id.as_str()));
                 let resp = ui.interact(tile_id, tile_r, Sense::Drag);
                 if resp.hovered {
@@ -1377,15 +1548,21 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
                     ui.surface.text_color().alpha(0.14)
                 };
                 let text_col = ui.surface.text_color();
+                let fav = lookup_favicon_for_session_or_url(
+                    Some(&tab.id),
+                    &tab.url,
+                    props.tab_favicons,
+                    props.host_favicons,
+                );
                 {
                     let mut p = ui.painter();
                     p.fill(tile_r, Corner::Radius(11.0), fill);
                     p.stroke(tile_r, Corner::Radius(11.0), 1.0, border);
-                    if let Some(&fav) = props.tab_favicons.get(&tab.id) {
+                    if let Some(fav_img) = fav {
                         p.image(
-                            Rect::from_center_size(tile_r.center(), Vec2::splat(18.0)),
+                            Rect::from_center_size(tile_r.center(), Vec2::splat(icon_sz)),
                             Corner::Radius(4.0),
-                            fav,
+                            fav_img,
                             rect(0.0, 0.0, 1.0, 1.0),
                             Color::WHITE,
                         );
@@ -1396,7 +1573,12 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
                             Icon::Globe
                         };
                         let fg = if is_active { accent } else { text_col };
-                        p.icon(tile_r.center(), 16.0, fallback_icon, fg);
+                        p.icon(
+                            tile_r.center(),
+                            (icon_sz - 1.5).max(13.0),
+                            fallback_icon,
+                            fg,
+                        );
                     }
                     if tab.private_mode {
                         p.icon(
@@ -1488,6 +1670,44 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
                 render_tab_context_menu(ui.ctx, &resp, tab, state, idx, false, false, output);
             });
         }
+        if let Some((_, dragged_id)) = ui.ctx.dragged::<(usize, String)>()
+            && !state
+                .tabs
+                .iter()
+                .find(|t| t.id == dragged_id)
+                .is_some_and(|t| t.pinned)
+            && shown_pins.len() < 12
+        {
+            let tail_r = ui.allocate(vec2(ui.available_width(), 28.0));
+            let hovering = ui.ctx.drag_over::<(usize, String)>(tail_r);
+            let accent = ui.ctx.theme.accent;
+            let tail_sec_col = ui.surface.secondary_color();
+            let lbl = ui.layout_text("+ Drop here to add Favorite", &TextStyle::new(10.5));
+            {
+                let mut p = ui.painter();
+                p.fill(
+                    tail_r,
+                    Corner::Radius(9.0),
+                    accent.alpha(if hovering { 0.22 } else { 0.10 }),
+                );
+                p.stroke(
+                    tail_r,
+                    Corner::Radius(9.0),
+                    1.0,
+                    accent.alpha(if hovering { 0.90 } else { 0.40 }),
+                );
+                p.text(tail_r.center() - lbl.size * 0.5, &lbl, tail_sec_col);
+            }
+            if ui.ctx.take_drop::<(usize, String)>(tail_r).is_some()
+                && let Some((_, last_pin)) = shown_pins.last()
+            {
+                output.commands.push(AppCommand::MovePinnedTab {
+                    dragged_id,
+                    target_id: last_pin.id.clone(),
+                    after: true,
+                });
+            }
+        }
         ui.separator();
     }
 
@@ -1525,13 +1745,26 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
         }
     });
 
+    let active_cid = state.active_container_id();
+    let closed_for_container: Vec<(usize, &crate::browser::ClosedTabSnapshot)> = {
+        let len = state.closed_tabs.len();
+        state
+            .closed_tabs
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, snap)| snap.container_id == active_cid)
+            .map(|(orig_idx, snap)| (len - 1 - orig_idx, snap))
+            .collect()
+    };
+
     let mut restore_btn_rect: Option<Rect> = None;
     let mut restore_btn_hovered = false;
     ui.bottom(|ui| {
-        let restore_lbl = if state.closed_tabs.is_empty() {
+        let restore_lbl = if closed_for_container.is_empty() {
             "Restore".to_owned()
         } else {
-            format!("Restore ({})", state.closed_tabs.len())
+            format!("Restore ({})", closed_for_container.len())
         };
         let btn = ui.add(
             Button::new(&restore_lbl)
@@ -1547,7 +1780,7 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
         }
     });
 
-    // Hover popover over Restore button: shows 5 latest closed tabs + Show More scrollable view.
+    // Hover popover over Restore button: shows 5 latest closed tabs in active container.
     if let Some(btn_r) = restore_btn_rect {
         let hover_open_mem = Id::new("aether-restore-hover-open");
         let show_more_mem = Id::new("aether-restore-show-more");
@@ -1562,14 +1795,14 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
             zone.contains(p)
         });
         let is_open =
-            !state.closed_tabs.is_empty() && (restore_btn_hovered || (was_open && ptr_in_card));
+            !closed_for_container.is_empty() && (restore_btn_hovered || (was_open && ptr_in_card));
         ui.ctx.set(hover_open_mem, is_open);
         if !is_open {
             ui.ctx.set(show_more_mem, false);
             ui.ctx.set(hover_rect_mem, None::<Rect>);
         } else {
             let mut show_more = ui.ctx.get::<bool>(show_more_mem);
-            let total = state.closed_tabs.len();
+            let total = closed_for_container.len();
             let visible_count = if show_more {
                 total.min(8)
             } else {
@@ -1611,13 +1844,21 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
                             .fade(4.0, 4.0)
                             .show(ui, |ui| {
                                 ui.spacing = 4.0;
-                                for (rev_idx, snap) in state.closed_tabs.iter().rev().enumerate() {
+                                for &(rev_idx, snap) in &closed_for_container {
+                                    let fav = lookup_favicon_for_session_or_url(
+                                        None,
+                                        &snap.url,
+                                        props.tab_favicons,
+                                        props.host_favicons,
+                                    );
                                     let row = list_item_card(
                                         ui,
                                         Id::new(("restore-item", rev_idx)),
                                         Icon::RotateCcw,
+                                        fav,
                                         &snap.title,
                                         &snap.url,
+                                        None,
                                         None,
                                     );
                                     if row.clicked {
@@ -1629,13 +1870,21 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
                                 }
                             });
                     } else {
-                        for (rev_idx, snap) in state.closed_tabs.iter().rev().take(5).enumerate() {
+                        for &(rev_idx, snap) in closed_for_container.iter().take(5) {
+                            let fav = lookup_favicon_for_session_or_url(
+                                None,
+                                &snap.url,
+                                props.tab_favicons,
+                                props.host_favicons,
+                            );
                             let row = list_item_card(
                                 ui,
                                 Id::new(("restore-item", rev_idx)),
                                 Icon::RotateCcw,
+                                fav,
                                 &snap.title,
                                 &snap.url,
+                                None,
                                 None,
                             );
                             if row.clicked {
@@ -1698,7 +1947,12 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
                             idx,
                             tab,
                             state,
-                            props.tab_favicons.get(&tab.id).copied(),
+                            lookup_favicon_for_session_or_url(
+                                Some(&tab.id),
+                                &tab.url,
+                                props.tab_favicons,
+                                props.host_favicons,
+                            ),
                             true,
                             can_up,
                             can_down,
@@ -1763,7 +2017,12 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
                     idx,
                     tab,
                     state,
-                    props.tab_favicons.get(&tab.id).copied(),
+                    lookup_favicon_for_session_or_url(
+                        Some(&tab.id),
+                        &tab.url,
+                        props.tab_favicons,
+                        props.host_favicons,
+                    ),
                     false,
                     can_up,
                     can_down,
@@ -2240,20 +2499,18 @@ fn render_tab_row(
                 accent.alpha(0.25),
             );
         } else if let Some(fav_img) = favicon
-            && !matches!(
-                tab.load_state,
-                TabLoadState::Loading
-                    | TabLoadState::Error
-                    | TabLoadState::Crashed
-                    | TabLoadState::Suspended
-            )
+            && !matches!(tab.load_state, TabLoadState::Error | TabLoadState::Crashed)
         {
             p.image(
                 Rect::from_center_size(icon_center, Vec2::splat(15.0)),
                 Corner::Radius(4.0),
                 fav_img,
                 rect(0.0, 0.0, 1.0, 1.0),
-                Color::WHITE,
+                if tab.load_state == TabLoadState::Suspended {
+                    Color::WHITE.alpha(0.60)
+                } else {
+                    Color::WHITE
+                },
             );
         } else {
             p.icon(icon_center, 13.5, status_icon, status_color);
@@ -2481,7 +2738,10 @@ fn render_tab_context_menu(
                     ""
                 };
                 if ui
-                    .add(MenuItem::new(&format!("{prefix}{}", cont.name)).icon(Icon::User))
+                    .add(
+                        MenuItem::new(&format!("{prefix}{}", cont.name))
+                            .icon(resolve_container_visual(&state.config.containers, cont.id).icon),
+                    )
                     .clicked
                 {
                     ui.ctx.set_popup(menu_id, false);
@@ -2577,7 +2837,8 @@ fn render_section_header(ui: &mut Ui, title: &str, right_buttons: impl FnOnce(&m
     ui.space(4.0);
 }
 
-fn render_bookmarks_section(ui: &mut Ui, state: &AppState, output: &mut SidebarOutput) {
+fn render_bookmarks_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut SidebarOutput) {
+    let state = props.state;
     render_section_header(ui, "BOOKMARKS", |ui| {
         if state.active_url().is_some()
             && ui
@@ -2602,25 +2863,43 @@ fn render_bookmarks_section(ui: &mut Ui, state: &AppState, output: &mut SidebarO
                 return;
             }
             for bm in &state.bookmarks {
+                let fav = lookup_favicon_for_session_or_url(
+                    None,
+                    &bm.url,
+                    props.tab_favicons,
+                    props.host_favicons,
+                );
+                let cvis = resolve_container_visual(&state.config.containers, bm.container_id);
+                let badge_label = if cvis.emoji.trim().is_empty() {
+                    cvis.name.clone()
+                } else {
+                    format!("{} {}", cvis.emoji.trim(), cvis.name)
+                };
                 if list_item_card(
                     ui,
                     Id::new(("bm", bm.id)),
                     Icon::Bookmark,
+                    fav,
                     &bm.title,
                     &bm.url,
                     None,
+                    Some((&badge_label, cvis.icon, cvis.color)),
                 )
                 .clicked
                 {
-                    output.commands.push(AppCommand::NavigateActive {
-                        input: bm.url.clone(),
+                    output.commands.push(AppCommand::OpenBookmark {
+                        url: bm.url.clone(),
+                        container_id: bm.container_id,
                     });
                 }
             }
         });
 }
 
-fn render_history_section(ui: &mut Ui, state: &AppState, output: &mut SidebarOutput) {
+fn render_history_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut SidebarOutput) {
+    let state = props.state;
+    let active_vis =
+        resolve_container_visual(&state.config.containers, state.active_container_id());
     render_section_header(ui, "HISTORY", |ui| {
         if ui
             .add(
@@ -2636,13 +2915,23 @@ fn render_history_section(ui: &mut Ui, state: &AppState, output: &mut SidebarOut
             });
         }
     });
+    ui.caption(&format!(
+        "Isolated to: {} {}",
+        if active_vis.emoji.trim().is_empty() {
+            ""
+        } else {
+            active_vis.emoji.trim()
+        },
+        active_vis.name
+    ));
+    ui.space(2.0);
     ScrollArea::new()
         .id("aether-history-list")
         .fade(6.0, 6.0)
         .show(ui, |ui| {
             ui.spacing = 4.0;
             if state.history.is_empty() {
-                ui.caption("Browsing history is empty.");
+                ui.caption("No browsing history in this container yet.");
                 return;
             }
             for entry in &state.history {
@@ -2656,13 +2945,21 @@ fn render_history_section(ui: &mut Ui, state: &AppState, output: &mut SidebarOut
                     format_unix_date(entry.visited_at),
                     entry.visit_count
                 );
+                let fav = lookup_favicon_for_session_or_url(
+                    None,
+                    &entry.url,
+                    props.tab_favicons,
+                    props.host_favicons,
+                );
                 if list_item_card(
                     ui,
                     Id::new(("hist", entry.id)),
                     Icon::Clock,
+                    fav,
                     title,
                     &entry.url,
                     Some(&visit_date),
+                    None,
                 )
                 .clicked
                 {
@@ -2711,9 +3008,11 @@ fn render_downloads_section(ui: &mut Ui, state: &AppState, output: &mut SidebarO
                     ui,
                     Id::new(("dl", dl.id)),
                     icon,
+                    None,
                     &dl.filename,
                     &format!("{ext} • {label}"),
-                    Some(&dl.target_path),
+                    Some(dl.target_path.as_str()),
+                    None,
                 );
                 if resp.clicked && dl.status == DownloadStatus::Completed {
                     output.commands.push(AppCommand::OpenDownloadedFile {
@@ -2749,12 +3048,13 @@ fn render_downloads_section(ui: &mut Ui, state: &AppState, output: &mut SidebarO
 
 fn render_panels_section(
     ui: &mut Ui,
-    state: &AppState,
+    props: &SidebarProps<'_>,
     panel_name_input: &mut String,
     panel_url_input: &mut String,
     output: &mut SidebarOutput,
 ) {
-    render_section_header(ui, "SIDE WEB PANELS", |ui| {
+    let state = props.state;
+    render_section_header(ui, "CONTAINER PANELS", |ui| {
         if state.sidebar.active_web_panel_id.is_some()
             && ui
                 .add(Button::new("Back to Tabs").small().static_press())
@@ -2765,6 +3065,8 @@ fn render_panels_section(
                 .push(AppCommand::ActivateWebPanel { panel_id: None });
         }
     });
+    ui.caption("Side panels run persistent pages inside their assigned Container (isolated cookies & storage).");
+    ui.space(2.0);
 
     ui.add(
         TextEdit::new(panel_name_input)
@@ -2782,9 +3084,69 @@ fn render_panels_section(
     let submitted = (url_resp.focused || was_url_focused) && ui.ctx.input.take_key(Key::Enter);
     ui.ctx.set(url_focus_mem, url_resp.focused);
 
+    let panel_cont_mem = Id::new("aether-new-panel-container-id");
+    let mut chosen_cid: u32 = ui.ctx.get(panel_cont_mem);
+    if !state.config.containers.iter().any(|c| c.id == chosen_cid) {
+        chosen_cid = state.active_container_id();
+    }
+    let chosen_vis = resolve_container_visual(&state.config.containers, chosen_cid);
+    let picker_lbl = if chosen_vis.emoji.trim().is_empty() {
+        format!("Container: {}", chosen_vis.name)
+    } else {
+        format!("{} {}", chosen_vis.emoji.trim(), chosen_vis.name)
+    };
+
+    let cont_pop_id = Id::new("aether-new-panel-container-pop");
+    let cont_pop_open = popup_shown(ui.ctx, cont_pop_id);
+    let picker_btn = ui.add(
+        Button::new(&picker_lbl)
+            .icon(chosen_vis.icon)
+            .small()
+            .tinted(chosen_vis.color)
+            .selected(cont_pop_open)
+            .static_press()
+            .width(ui.available_width()),
+    );
+    if picker_btn.clicked {
+        ui.ctx.toggle_popup(cont_pop_id);
+    }
+    popup_below(
+        ui.ctx,
+        cont_pop_id,
+        picker_btn.rect,
+        Corner::Radius(9.0),
+        215.0,
+        |ui| {
+            ui.spacing = 2.0;
+            for cont in &state.config.containers {
+                let cv = resolve_container_visual(&state.config.containers, cont.id);
+                let row_lbl = if cv.emoji.trim().is_empty() {
+                    cv.name
+                } else {
+                    format!("{} {}", cv.emoji.trim(), cv.name)
+                };
+                if ui
+                    .add(
+                        MenuItem::new(&row_lbl)
+                            .icon(cv.icon)
+                            .checked(cont.id == chosen_cid),
+                    )
+                    .clicked
+                {
+                    chosen_cid = cont.id;
+                    ui.ctx.set(panel_cont_mem, cont.id);
+                    ui.ctx.set_popup(cont_pop_id, false);
+                }
+            }
+        },
+    );
+    if cont_pop_open || ui.ctx.popup_open(cont_pop_id) {
+        output.popup_open = true;
+    }
+
     let add_clicked = ui
         .add(
-            Button::new("Pin Gecko Panel")
+            Button::new("Pin Container Panel")
                 .icon(Icon::Plus)
                 .small()
                 .static_press()
@@ -2796,6 +3158,7 @@ fn render_panels_section(
         output.commands.push(AppCommand::AddWebPanel {
             name: panel_name_input.clone(),
             url: panel_url_input.clone(),
+            container_id: chosen_cid,
         });
         panel_name_input.clear();
         panel_url_input.clear();
@@ -2808,13 +3171,13 @@ fn render_panels_section(
         .show(ui, |ui| {
             ui.spacing = 4.0;
             if state.web_panels.is_empty() {
-                ui.caption("Add any website above to run it in an isolated Gecko panel.");
+                ui.caption("Add a website above and assign it to any Container above.");
                 return;
             }
             for panel in &state.web_panels {
                 let active = state.sidebar.active_web_panel_id.as_deref() == Some(&panel.record.id);
                 let w = ui.available_width();
-                let rect = ui.allocate(vec2(w, 42.0));
+                let rect = ui.allocate(vec2(w, 46.0));
                 let rm_rect = Rect::from_center_size(
                     vec2(rect.max.x - 14.0, rect.center().y),
                     Vec2::splat(20.0),
@@ -2837,6 +3200,7 @@ fn render_panels_section(
                     ui.ctx.cursor = Cursor::Pointer;
                 }
 
+                let dark = ui.surface.darkness() > 0.5;
                 let accent = ui.ctx.theme.accent;
                 let text_color = ui.surface.text_color();
                 let muted_color = ui.surface.secondary_color();
@@ -2855,29 +3219,73 @@ fn render_panels_section(
                     text_color.alpha(0.11)
                 };
 
-                let tw = (body_rect.width() - 28.0).max(20.0);
+                let cvis =
+                    resolve_container_visual(&state.config.containers, panel.record.container_id);
+                let c_tag = if cvis.emoji.trim().is_empty() {
+                    cvis.name.clone()
+                } else {
+                    format!("{} {}", cvis.emoji.trim(), cvis.name)
+                };
+                let c_col = cvis.color.ensure_contrast_on(dark);
+                let badge_l = ui.layout_text(&c_tag, &TextStyle::new(9.5).weight(Weight::Medium));
+                let pill_w = (badge_l.size.x + 22.0).clamp(44.0, 96.0);
+                let pill_r = Rect::from_min_size(
+                    vec2(rm_rect.min.x - pill_w - 4.0, rect.min.y + 5.0),
+                    vec2(pill_w, 17.0),
+                );
+                let tw = (pill_r.min.x - rect.min.x - 32.0).max(20.0);
                 let title_l = ui.layout_text(
                     &panel.record.name,
                     &TextStyle::new(12.5).weight(Weight::Semibold).truncate(tw),
                 );
-                let url_l = ui.layout_text(&panel.current_url, &TextStyle::new(10.5).truncate(tw));
+                let url_w = (body_rect.width() - 32.0).max(20.0);
+                let url_l =
+                    ui.layout_text(&panel.current_url, &TextStyle::new(10.5).truncate(url_w));
+                let fav = lookup_favicon_for_session_or_url(
+                    Some(&panel.gecko_session_id),
+                    &panel.current_url,
+                    props.tab_favicons,
+                    props.host_favicons,
+                );
                 {
                     let mut p = ui.painter();
                     p.fill(rect, Corner::Radius(10.0), fill);
                     p.stroke(rect, Corner::Radius(10.0), 1.0, border);
-                    p.icon(
-                        vec2(rect.min.x + 14.0, rect.center().y),
-                        13.0,
-                        Icon::Layers,
-                        if active { accent } else { muted_color },
-                    );
+                    let ic = vec2(rect.min.x + 14.0, rect.center().y);
+                    if let Some(fav_img) = fav {
+                        p.image(
+                            Rect::from_center_size(ic, Vec2::splat(14.0)),
+                            Corner::Radius(3.5),
+                            fav_img,
+                            rust_glass::geometry::rect(0.0, 0.0, 1.0, 1.0),
+                            Color::WHITE,
+                        );
+                    } else {
+                        p.icon(ic, 13.0, cvis.icon, if active { accent } else { c_col });
+                    }
                     p.text(
-                        vec2(rect.min.x + 26.0, rect.min.y + 6.0),
+                        vec2(rect.min.x + 28.0, rect.min.y + 6.0),
                         &title_l,
                         text_color,
                     );
+                    p.fill(pill_r, Corner::Radius(6.0), c_col.alpha(0.18));
+                    p.stroke(pill_r, Corner::Radius(6.0), 0.8, c_col.alpha(0.55));
+                    p.icon(
+                        vec2(pill_r.min.x + 8.0, pill_r.center().y),
+                        9.0,
+                        cvis.icon,
+                        c_col,
+                    );
                     p.text(
-                        vec2(rect.min.x + 26.0, rect.min.y + 22.0),
+                        vec2(
+                            pill_r.min.x + 15.0,
+                            pill_r.center().y - badge_l.size.y * 0.5,
+                        ),
+                        &badge_l,
+                        c_col,
+                    );
+                    p.text(
+                        vec2(rect.min.x + 28.0, rect.min.y + 24.0),
                         &url_l,
                         muted_color,
                     );
@@ -2893,6 +3301,53 @@ fn render_panels_section(
                     );
                 }
 
+                let p_menu_id = body_resp.id.with("ctx");
+                context_menu(ui.ctx, &body_resp, 200.0, |ui| {
+                    MenuItem::new("Assign Container")
+                        .icon(cvis.icon)
+                        .submenu(ui, |ui| {
+                            for cont in &state.config.containers {
+                                let cv =
+                                    resolve_container_visual(&state.config.containers, cont.id);
+                                let lbl = if cv.emoji.trim().is_empty() {
+                                    cv.name
+                                } else {
+                                    format!("{} {}", cv.emoji.trim(), cv.name)
+                                };
+                                if ui
+                                    .add(
+                                        MenuItem::new(&lbl)
+                                            .icon(cv.icon)
+                                            .checked(cont.id == panel.record.container_id),
+                                    )
+                                    .clicked
+                                {
+                                    ui.ctx.set_popup(p_menu_id, false);
+                                    output.commands.push(AppCommand::SetWebPanelContainer {
+                                        panel_id: panel.record.id.clone(),
+                                        container_id: cont.id,
+                                    });
+                                }
+                            }
+                        });
+                    if ui
+                        .add(
+                            MenuItem::new("Remove Panel")
+                                .icon(Icon::Trash)
+                                .destructive(),
+                        )
+                        .clicked
+                    {
+                        ui.ctx.set_popup(p_menu_id, false);
+                        output.commands.push(AppCommand::RemoveWebPanel {
+                            panel_id: panel.record.id.clone(),
+                        });
+                    }
+                });
+                if popup_shown(ui.ctx, p_menu_id) || ui.ctx.popup_open(p_menu_id) {
+                    output.popup_open = true;
+                }
+
                 if rm_resp.clicked {
                     output.commands.push(AppCommand::RemoveWebPanel {
                         panel_id: panel.record.id.clone(),
@@ -2906,16 +3361,19 @@ fn render_panels_section(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_item_card(
     ui: &mut Ui,
     id: Id,
-    icon: Icon,
+    fallback_icon: Icon,
+    favicon: Option<ImageId>,
     title: &str,
     subtitle: &str,
     hover_subtitle: Option<&str>,
+    badge: Option<(&str, Icon, Color)>,
 ) -> Response {
     let w = ui.available_width();
-    let rect = ui.allocate(vec2(w, 42.0));
+    let rect = ui.allocate(vec2(w, 44.0));
     let resp = ui.interact(id, rect, Sense::Click);
     if resp.hovered {
         ui.ctx.cursor = Cursor::Pointer;
@@ -2926,6 +3384,7 @@ fn list_item_card(
         _ => subtitle,
     };
 
+    let dark = ui.surface.darkness() > 0.5;
     let text_color = ui.surface.text_color();
     let muted_color = ui.surface.secondary_color();
     let fill = if resp.hovered {
@@ -2938,12 +3397,20 @@ fn list_item_card(
     } else {
         text_color.alpha(0.11)
     };
-    let tw = (w - 36.0).max(20.0);
+    let badge_layout = badge.map(|(txt, ic, col)| {
+        let cc = col.ensure_contrast_on(dark);
+        let l = ui.layout_text(txt, &TextStyle::new(9.5).weight(Weight::Medium));
+        let pw = (l.size.x + 22.0).clamp(44.0, 92.0);
+        (l, ic, cc, pw)
+    });
+    let title_right_reserve = badge_layout.as_ref().map_or(8.0, |(_, _, _, pw)| pw + 12.0);
+    let tw = (w - 30.0 - title_right_reserve).max(20.0);
+    let sub_w = (w - 36.0).max(20.0);
     let title_l = ui.layout_text(
         title,
         &TextStyle::new(12.5).weight(Weight::Medium).truncate(tw),
     );
-    let sub_l = ui.layout_text(shown_sub, &TextStyle::new(10.5).truncate(tw));
+    let sub_l = ui.layout_text(shown_sub, &TextStyle::new(10.5).truncate(sub_w));
     let sub_col = if resp.hovered && hover_subtitle.is_some() {
         ui.ctx.theme.accent
     } else {
@@ -2953,19 +3420,72 @@ fn list_item_card(
     let mut p = ui.painter();
     p.fill(rect, Corner::Radius(10.0), fill);
     p.stroke(rect, Corner::Radius(10.0), 1.0, border);
-    p.icon(
-        vec2(rect.min.x + 14.0, rect.center().y),
-        13.0,
-        icon,
-        sub_col,
-    );
+    let ic = vec2(rect.min.x + 14.0, rect.center().y);
+    if let Some(fav_img) = favicon {
+        p.image(
+            Rect::from_center_size(ic, Vec2::splat(14.5)),
+            Corner::Radius(3.5),
+            fav_img,
+            rust_glass::geometry::rect(0.0, 0.0, 1.0, 1.0),
+            Color::WHITE,
+        );
+    } else {
+        p.icon(ic, 13.0, fallback_icon, sub_col);
+    }
     p.text(
         vec2(rect.min.x + 28.0, rect.min.y + 6.0),
         &title_l,
         text_color,
     );
-    p.text(vec2(rect.min.x + 28.0, rect.min.y + 22.0), &sub_l, sub_col);
+    if let Some((b_l, b_ic, b_col, pw)) = badge_layout {
+        let pill_r = Rect::from_min_size(
+            vec2(rect.max.x - pw - 6.0, rect.min.y + 5.0),
+            vec2(pw, 16.5),
+        );
+        p.fill(pill_r, Corner::Radius(6.0), b_col.alpha(0.18));
+        p.stroke(pill_r, Corner::Radius(6.0), 0.8, b_col.alpha(0.55));
+        p.icon(
+            vec2(pill_r.min.x + 8.0, pill_r.center().y),
+            9.0,
+            b_ic,
+            b_col,
+        );
+        p.text(
+            vec2(pill_r.min.x + 15.0, pill_r.center().y - b_l.size.y * 0.5),
+            &b_l,
+            b_col,
+        );
+    }
+    p.text(vec2(rect.min.x + 28.0, rect.min.y + 24.0), &sub_l, sub_col);
     resp
+}
+
+/// Computes balanced row column counts and auto-aligned tile height for the Favorite Pins grid.
+pub(crate) fn compute_pin_grid_rows(count: usize, avail_w: f32) -> (Vec<usize>, f32) {
+    if count == 0 {
+        return (Vec::new(), 42.0);
+    }
+    let max_cols = if avail_w >= 260.0 { 4 } else { 3 }.max(1);
+    let num_rows = count.div_ceil(max_cols);
+    let base = count / num_rows;
+    let rem = count % num_rows;
+    let mut rows = Vec::with_capacity(num_rows);
+    for r in 0..num_rows {
+        rows.push(base + usize::from(r < rem));
+    }
+    let widest_cols = rows.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let approx_tile_w = ((avail_w - (widest_cols - 1.0) * 5.0) / widest_cols).max(32.0);
+    let raw_h = match num_rows {
+        1 => approx_tile_w * 0.56,
+        2 => approx_tile_w * 0.50,
+        _ => approx_tile_w * 0.44,
+    };
+    let (min_h, max_h) = match num_rows {
+        1 => (34.0, 46.0),
+        2 => (30.0, 38.0),
+        _ => (27.0, 34.0),
+    };
+    (rows, raw_h.clamp(min_h, max_h))
 }
 
 /// Convert UNIX epoch seconds cleanly into UTC human timestamp string (zero external chrono dep).
@@ -3057,5 +3577,22 @@ fn bordered_icon_button(
         resp.on_hover_text(ui, tooltip)
     } else {
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_pin_grid_rows;
+
+    #[test]
+    fn favorite_pin_grid_balances_rows_and_scales_tile_height() {
+        assert_eq!(compute_pin_grid_rows(0, 280.0), (Vec::new(), 42.0));
+        let (rows1, h1) = compute_pin_grid_rows(1, 280.0);
+        assert_eq!(rows1, vec![1]);
+        let (rows5, h5) = compute_pin_grid_rows(5, 280.0);
+        assert_eq!(rows5, vec![3, 2]);
+        let (rows9, h9) = compute_pin_grid_rows(9, 280.0);
+        assert_eq!(rows9, vec![3, 3, 3]);
+        assert!(h1 >= h5 && h5 >= h9);
     }
 }

@@ -22,6 +22,15 @@ export class AetherPageInfoParent extends JSWindowActorParent {
           String(message.data || "default")
         );
       }
+    } else if (message.name === "Aether:HoverUrl") {
+      const browser = this.browsingContext?.top?.embedderElement;
+      if (browser) {
+        Services.obs.notifyObservers(
+          browser,
+          "aether-hover-url",
+          String(message.data || "")
+        );
+      }
     } else if (message.name === "Aether:ContextMenu") {
       const browser = this.browsingContext?.top?.embedderElement;
       if (browser) {
@@ -39,6 +48,7 @@ export class AetherPageInfoParent extends JSWindowActorParent {
             selectionText: String(d.selectionText || ""),
             isEditable: Boolean(d.isEditable),
             pageUrl: topUrl,
+            domReference: d.domReference || null,
           })
         );
       }

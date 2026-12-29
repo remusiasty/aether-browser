@@ -105,9 +105,17 @@ impl Gpu {
                         wgpu::DeviceType::Cpu => 4,
                     }
                 };
-                let backend_rank = match info.backend {
-                    wgpu::Backend::Dx12 | wgpu::Backend::Metal | wgpu::Backend::Vulkan => 0,
-                    _ => 1,
+                let backend_rank = if cfg!(target_os = "windows") {
+                    match info.backend {
+                        wgpu::Backend::Dx12 => 0,
+                        wgpu::Backend::Vulkan => 1,
+                        _ => 2,
+                    }
+                } else {
+                    match info.backend {
+                        wgpu::Backend::Dx12 | wgpu::Backend::Metal | wgpu::Backend::Vulkan => 0,
+                        _ => 1,
+                    }
                 };
                 (dev_rank, backend_rank)
             });
@@ -1666,6 +1674,122 @@ impl Renderer {
         });
         self.images.insert(id.0, (t, group));
         *self.damage.image_gens.entry(id.0).or_insert(0) += 1;
+    }
+
+    /// Updates a dirty sub-rectangle of an existing single-mip streaming texture,
+    /// or allocates the texture when creating for the first time (if `x == 0 && y == 0 && rw == full_w && rh == full_h`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_image_rect(
+        &mut self,
+        id: ImageId,
+        full_w: u32,
+        full_h: u32,
+        x: u32,
+        y: u32,
+        rw: u32,
+        rh: u32,
+        data: &[u8],
+        bgra: bool,
+    ) {
+        if full_w == 0 || full_h == 0 || rw == 0 || rh == 0 {
+            return;
+        }
+        if x.saturating_add(rw) > full_w
+            || y.saturating_add(rh) > full_h
+            || data.len() != (rw as usize) * (rh as usize) * 4
+        {
+            return;
+        }
+        let format = if bgra {
+            wgpu::TextureFormat::Bgra8Unorm
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        if let Some((tex, _)) = self.images.get(&id.0)
+            && tex.width() == full_w
+            && tex.height() == full_h
+            && tex.format() == format
+            && tex.mip_level_count() == 1
+        {
+            self.write_texture(tex, 0, x, y, rw, rh, 4, data);
+            *self.damage.image_gens.entry(id.0).or_insert(0) += 1;
+            return;
+        }
+        if x == 0 && y == 0 && rw == full_w && rh == full_h {
+            self.update_image(id, full_w, full_h, data, bgra);
+        }
+    }
+
+    /// Copies frames from external GPU textures (e.g. DX12-imported DXGI surfaces) into
+    /// persistent `Bgra8Unorm` streaming textures in a single GPU command encoder.
+    pub fn copy_external_textures(&mut self, copies: &[(ImageId, u32, u32, wgpu::Texture)]) {
+        if copies.is_empty() {
+            return;
+        }
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("external-gpu-copy"),
+            });
+        let mut copied_any = false;
+        for (id, w, h, src) in copies {
+            if *w == 0 || *h == 0 {
+                continue;
+            }
+            let format = wgpu::TextureFormat::Bgra8Unorm;
+            let needs_create = match self.images.get(&id.0) {
+                Some((tex, _)) => {
+                    tex.width() != *w
+                        || tex.height() != *h
+                        || tex.format() != format
+                        || tex.mip_level_count() != 1
+                }
+                None => true,
+            };
+            if needs_create {
+                let t = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("stream-image-gpu"),
+                    size: wgpu::Extent3d {
+                        width: *w,
+                        height: *h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("stream-image-gpu"),
+                    layout: &self.image_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &t.create_view(&Default::default()),
+                        ),
+                    }],
+                });
+                self.images.insert(id.0, (t, group));
+            }
+            if let Some((dst, _)) = self.images.get(&id.0) {
+                enc.copy_texture_to_texture(
+                    src.as_image_copy(),
+                    dst.as_image_copy(),
+                    wgpu::Extent3d {
+                        width: *w,
+                        height: *h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                *self.damage.image_gens.entry(id.0).or_insert(0) += 1;
+                copied_any = true;
+            }
+        }
+        if copied_any {
+            self.queue.submit([enc.finish()]);
+        }
     }
 
     pub fn remove_image(&mut self, id: ImageId) {

@@ -1,7 +1,55 @@
+#[cfg(target_os = "windows")]
+pub mod dxgi;
 pub mod linux;
 pub mod macos;
 pub mod shm;
 pub mod windows;
+
+/// Pending frame update (full SHM frame, dirty SHM sub-rect, or zero-copy DXGI handle).
+#[derive(Clone)]
+pub enum PendingFrame {
+    Full(RawFrame),
+    Dirty {
+        seq: u64,
+        full_w: u32,
+        full_h: u32,
+        dirty: shm::DirtyRect,
+        bgra: Vec<u8>,
+    },
+    Dxgi(shm::DxgiFrameMetadata),
+}
+
+impl From<shm::FrameUpdate> for PendingFrame {
+    fn from(upd: shm::FrameUpdate) -> Self {
+        match upd {
+            shm::FrameUpdate::ShmFull {
+                seq,
+                width,
+                height,
+                bgra_pixels,
+            } => Self::Full(RawFrame {
+                seq,
+                width,
+                height,
+                bgra: bgra_pixels,
+            }),
+            shm::FrameUpdate::ShmDirty {
+                seq,
+                width,
+                height,
+                dirty,
+                bgra_subrect,
+            } => Self::Dirty {
+                seq,
+                full_w: width,
+                full_h: height,
+                dirty,
+                bgra: bgra_subrect,
+            },
+            shm::FrameUpdate::Dxgi(meta) => Self::Dxgi(meta),
+        }
+    }
+}
 
 /// Owned BGRA8 frame pixels produced by the Gecko shared-memory compositor.
 #[derive(Clone)]

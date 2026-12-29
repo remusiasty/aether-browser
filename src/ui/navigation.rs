@@ -42,6 +42,9 @@ pub struct NavBarProps<'a> {
     pub private_mode: bool,
     pub active_container: Option<&'a ContainerProfile>,
     pub adblock_enabled: bool,
+    pub adblock_spoof_enabled: bool,
+    pub active_site_host: Option<String>,
+    pub site_adblock_paused: bool,
     pub adblock_rule_count: usize,
     pub custom_adblock_count: usize,
     pub blocked_ads_count: u64,
@@ -54,6 +57,7 @@ pub struct NavBarProps<'a> {
     pub custom_aliases: &'a [CustomSearchAlias],
     pub bookmarks: &'a [BookmarkRecord],
     pub history: &'a [HistoryEntry],
+    pub host_favicons: &'a std::collections::HashMap<String, ImageId>,
     pub search_index_active: bool,
 }
 
@@ -67,6 +71,9 @@ pub struct NavBarResult {
 pub struct AdblockPopupInfo<'a> {
     pub id_source: &'static str,
     pub adblock_enabled: bool,
+    pub spoof_enabled: bool,
+    pub active_host: Option<&'a str>,
+    pub site_paused: bool,
     pub blocked_ads_count: u64,
     pub rule_count: usize,
     pub custom_rule_count: usize,
@@ -119,7 +126,19 @@ pub fn render_winui_hover_titlebar(
                 {
                     let dot_col = crate::ui::appearance::parse_hex_color(&c.color_hex)
                         .unwrap_or(ui.ctx.theme.accent);
-                    let badge = ui.add(Button::new(&c.name).small().tinted(dot_col).static_press());
+                    let icon = crate::ui::appearance::container_vector_icon(&c.icon_key);
+                    let lbl = if c.emoji.trim().is_empty() {
+                        c.name.clone()
+                    } else {
+                        format!("{} {}", c.emoji.trim(), c.name)
+                    };
+                    let badge = ui.add(
+                        Button::new(&lbl)
+                            .icon(icon)
+                            .small()
+                            .tinted(dot_col)
+                            .static_press(),
+                    );
                     let _ = badge;
                 }
                 let title_l = ui.layout_text(
@@ -198,13 +217,14 @@ pub fn render_adblock_popup(
 ) -> bool {
     let pop_id = Id::new(info.id_source);
     let mut enabled = info.adblock_enabled;
+    let mut spoof_enabled = info.spoof_enabled;
 
     popup_below(ctx, pop_id, anchor, Corner::Radius(8.0), 356.0, |ui| {
         ui.spacing = 10.0;
         ui.horizontal(|ui| {
             ui.spacing = 10.0;
             let badge = ui.allocate(Vec2::splat(32.0));
-            let shield_col = if enabled {
+            let shield_col = if enabled && !info.site_paused {
                 Color::rgb(0.88, 0.24, 0.36)
             } else {
                 ui.surface.secondary_color()
@@ -216,12 +236,16 @@ pub fn render_adblock_popup(
                 p.icon(badge.center(), 17.0, Icon::Shield, shield_col);
             }
             ui.scope(|ui| {
-                ui.spacing = 1.0;
+                ui.spacing = 2.0;
                 ui.strong("Adblock & Tracker Shield");
-                ui.caption(if enabled {
-                    "Active • Filtering in Gecko"
-                } else {
+                ui.caption(if !enabled {
                     "Paused • Bypassing filters"
+                } else if info.site_paused {
+                    "Paused on this site"
+                } else if spoof_enabled {
+                    "Active • Spoofing Anti-Adblock"
+                } else {
+                    "Active • Filtering in Gecko"
                 });
             });
             ui.spacer();
@@ -229,6 +253,41 @@ pub fn render_adblock_popup(
                 commands.push(AppCommand::SetAdblockEnabled(enabled));
             }
         });
+
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            ui.scope(|ui| {
+                ui.spacing = 2.0;
+                ui.label("Anti-Adblock Spoofing");
+                ui.caption("Serve safe ad stubs & hide blocker probes");
+            });
+            ui.spacer();
+            if ui.add(Toggle::new(&mut spoof_enabled)).changed() {
+                commands.push(AppCommand::SetAdblockSpoofEnabled(spoof_enabled));
+            }
+        });
+
+        if let Some(host) = info.active_host
+            && !host.is_empty()
+        {
+            let btn_label = if info.site_paused {
+                format!("Resume Shield on {host}")
+            } else {
+                format!("Pause Shield on {host}")
+            };
+            if ui
+                .add(
+                    Button::new(&btn_label)
+                        .icon(Icon::Shield)
+                        .small()
+                        .static_press()
+                        .width(ui.available_width()),
+                )
+                .clicked
+            {
+                commands.push(AppCommand::ToggleAdblockSiteException(host.to_owned()));
+            }
+        }
 
         ui.separator();
 
@@ -251,12 +310,17 @@ pub fn render_adblock_popup(
         });
 
         ui.scope(|ui| {
-            ui.spacing = 3.0;
+            ui.spacing = 4.0;
             ui.caption("ACTIVE BLOCKLISTS");
             ui.horizontal(|ui| {
                 ui.label("EasyList Core + EasyPrivacy");
                 ui.spacer();
                 ui.caption("Bundled");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Anti-Adblock Surrogates");
+                ui.spacer();
+                ui.caption(if info.spoof_enabled { "Active" } else { "Off" });
             });
             if info.custom_rule_count > 0 {
                 ui.horizontal(|ui| {
@@ -279,7 +343,7 @@ pub fn render_adblock_popup(
         ui.separator();
 
         ui.scope(|ui| {
-            ui.spacing = 3.0;
+            ui.spacing = 4.0;
             ui.caption("RECENTLY BLOCKED HOSTS");
             if info.recent_blocked_hosts.is_empty() {
                 ui.caption("No trackers or ad hosts blocked in this session yet.");
@@ -462,6 +526,23 @@ fn render_nav_more_menu_popup(
             commands.push(AppCommand::OpenExtensionsMarketplace);
         }
         if ui
+            .add(MenuItem::new("Find in Page (Ctrl+F)").icon(Icon::Search))
+            .clicked
+        {
+            ui.ctx.set_popup(pop_id, false);
+            commands.push(AppCommand::OpenFindBar);
+        }
+        if ui
+            .add(MenuItem::new("Developer Tools (F12)").icon(Icon::Sliders))
+            .clicked
+        {
+            ui.ctx.set_popup(pop_id, false);
+            commands.push(AppCommand::OpenDevTools {
+                tool_id: "inspector".to_owned(),
+                inspect_element: false,
+            });
+        }
+        if ui
             .add(MenuItem::new("Gecko Engine Flags").icon(Icon::Sliders))
             .clicked
         {
@@ -534,8 +615,20 @@ pub fn render_nav_bar(
         nav_sug_idx = 0;
         ctx.set(nav_prev_q_mem, url_input.clone());
     }
+    let prev_q_mem = Id::new("aether-nav-sug-prev-q");
+    let prev_q: String = ctx.get(prev_q_mem);
+    if *url_input != prev_q {
+        nav_sug_idx = 0;
+        ctx.set(prev_q_mem, url_input.clone());
+    }
+    let prev_drop_rect: Option<Rect> = ctx.get(Id::new("aether-nav-drop-rect"));
+    let drop_pointer_hot =
+        prev_drop_rect.is_some_and(|r| ctx.input.pointer.is_some_and(|p| r.contains(p)));
     let mut pre_suggestions = Vec::new();
-    if was_nav_url_focused && !url_input.trim().is_empty() {
+    if (was_nav_url_focused || drop_pointer_hot)
+        && props.browser_settings.search_autocomplete_enabled
+        && !url_input.trim().is_empty()
+    {
         pre_suggestions = build_omnibox_suggestions_with_aliases(
             url_input,
             props.browser_settings,
@@ -546,10 +639,10 @@ pub fn render_nav_bar(
         );
         if !pre_suggestions.is_empty() {
             let max_i = pre_suggestions.len() - 1;
-            if ctx.input.take_key(Key::Down) {
+            if was_nav_url_focused && ctx.input.take_key(Key::Down) {
                 nav_sug_idx = (nav_sug_idx + 1).min(max_i);
             }
-            if ctx.input.take_key(Key::Up) {
+            if was_nav_url_focused && ctx.input.take_key(Key::Up) {
                 nav_sug_idx = nav_sug_idx.saturating_sub(1);
             }
             nav_sug_idx = nav_sug_idx.min(max_i);
@@ -684,13 +777,21 @@ pub fn render_nav_bar(
                     } else if let Some(c) = props.active_container
                         && c.id > 0
                     {
-                        let c_col = crate::ui::appearance::parse_hex_color(&c.color_hex)
-                            .unwrap_or(ui.ctx.theme.accent);
+                        let vis = crate::ui::appearance::resolve_container_visual(
+                            &props.state.config.containers,
+                            c.id,
+                        );
+                        let lbl = if vis.emoji.trim().is_empty() {
+                            vis.name
+                        } else {
+                            format!("{} {}", vis.emoji.trim(), vis.name)
+                        };
                         let _ = ui.add(
-                            Button::new(&c.name)
+                            Button::new(&lbl)
+                                .icon(vis.icon)
                                 .corner(Corner::Radius(9.0))
                                 .small()
-                                .tinted(c_col)
+                                .tinted(vis.color)
                                 .static_press(),
                         );
                     }
@@ -892,7 +993,10 @@ pub fn render_nav_bar(
             });
         });
 
-    let suggestions = if url_focused && !url_input.trim().is_empty() {
+    let suggestions = if (url_focused || was_nav_url_focused || drop_pointer_hot)
+        && props.browser_settings.search_autocomplete_enabled
+        && !url_input.trim().is_empty()
+    {
         if pre_suggestions.is_empty() {
             build_omnibox_suggestions_with_aliases(
                 url_input,
@@ -910,7 +1014,7 @@ pub fn render_nav_bar(
     };
     ctx.set(nav_focus_mem, url_focused);
 
-    if url_focused && !url_input.trim().is_empty() {
+    if (url_focused || was_nav_url_focused) && !url_input.trim().is_empty() {
         if let Some(comp) = suggestions
             .get(nav_sug_idx)
             .and_then(|s| s.inline_completion.as_ref())
@@ -925,30 +1029,53 @@ pub fn render_nav_bar(
             ctx.request_repaint();
         }
         if ctx.input.take_key(Key::Enter) {
-            let target = suggestions
-                .get(nav_sug_idx)
-                .map(|s| s.target_input.clone())
-                .unwrap_or_else(|| url_input.clone());
-            commands.push(AppCommand::NavigateActive { input: target });
+            if let Some(chosen) = suggestions.get(nav_sug_idx) {
+                *url_input = chosen.target_input.clone();
+                if let Some(cid) = chosen.container_id {
+                    commands.push(AppCommand::OpenBookmark {
+                        url: chosen.target_input.clone(),
+                        container_id: cid,
+                    });
+                } else {
+                    commands.push(AppCommand::NavigateActive {
+                        input: chosen.target_input.clone(),
+                    });
+                }
+            } else {
+                commands.push(AppCommand::NavigateActive {
+                    input: url_input.clone(),
+                });
+            }
+            ctx.set(nav_focus_mem, false);
             ctx.set_focus(None);
         }
-    } else if url_focused && ctx.input.take_key(Key::Enter) {
+    } else if (url_focused || was_nav_url_focused) && ctx.input.take_key(Key::Enter) {
         commands.push(AppCommand::NavigateActive {
             input: url_input.clone(),
         });
+        ctx.set(nav_focus_mem, false);
         ctx.set_focus(None);
     }
 
-    if url_focused
-        && !suggestions.is_empty()
-        && let Some(u_rect) = url_rect
-    {
+    let show_drop = (url_focused || drop_pointer_hot) && !suggestions.is_empty();
+    if !show_drop {
+        ctx.set(Id::new("aether-nav-drop-rect"), None::<Rect>);
+    }
+    if show_drop && let Some(u_rect) = url_rect {
         let drop_h = (suggestions.len() as f32 * 38.0 + 12.0).min(280.0);
         let drop_w = u_rect.width().max(320.0);
         let drop_x = (u_rect.center().x - drop_w * 0.5)
             .clamp(8.0, (ctx.screen.max.x - drop_w - 8.0).max(8.0));
         let drop_rect = Rect::from_min_size(vec2(drop_x, u_rect.max.y + 6.0), vec2(drop_w, drop_h));
+        ctx.set(Id::new("aether-nav-drop-rect"), Some(drop_rect));
         blocked_rects.push(drop_rect);
+        let prev_ptr_mem = Id::new("aether-nav-sug-prev-ptr");
+        let prev_ptr: Option<Vec2> = ctx.get(prev_ptr_mem);
+        let cur_ptr = ctx.input.pointer;
+        let ptr_moved = cur_ptr.is_some() && cur_ptr != prev_ptr;
+        if ptr_moved {
+            ctx.set(prev_ptr_mem, cur_ptr);
+        }
         Panel::new("aether-omnibox-dropdown", drop_rect)
             .corner(Corner::Radius(16.0))
             .padding(8.0)
@@ -964,14 +1091,16 @@ pub fn render_nav_bar(
                 ui.painter().fill(drop_rect, Corner::Radius(16.0), scrim);
                 ui.spacing = 4.0;
                 for (i, sug) in suggestions.iter().enumerate() {
-                    let icon = suggestion_icon(sug.kind);
                     let row_r = ui.allocate(vec2(ui.available_width(), 34.0));
                     let resp = ui.interact(Id::new(("nav-sug", i)), row_r, Sense::Click);
                     if resp.hovered {
                         ui.ctx.cursor = Cursor::Pointer;
+                        if ptr_moved {
+                            nav_sug_idx = i;
+                            ui.ctx.set(nav_sug_idx_mem, i);
+                        }
                     }
                     let selected = i == nav_sug_idx;
-                    let dark = ui.surface.darkness() > 0.5;
                     let accent = ui.ctx.theme.accent;
                     let bg = if selected {
                         accent.alpha(if dark { 0.22 } else { 0.14 })
@@ -980,30 +1109,59 @@ pub fn render_nav_bar(
                     } else {
                         Color::TRANSPARENT
                     };
+                    let (icon, icon_col, title_txt) = if let Some(cid) = sug.container_id {
+                        let vis = crate::ui::appearance::resolve_container_visual(
+                            &props.state.config.containers,
+                            cid,
+                        );
+                        let tag = if vis.emoji.trim().is_empty() {
+                            vis.name
+                        } else {
+                            format!("{} {}", vis.emoji.trim(), vis.name)
+                        };
+                        (
+                            vis.icon,
+                            vis.color.ensure_contrast_on(dark),
+                            format!("[{}] {}", tag, sug.title),
+                        )
+                    } else {
+                        (
+                            suggestion_icon(sug.kind),
+                            ui.ctx.theme.accent.ensure_contrast_on(dark),
+                            sug.title.clone(),
+                        )
+                    };
                     let tw = (row_r.width() - 34.0).max(40.0);
                     let t_l = ui.layout_text(
-                        &sug.title,
+                        &title_txt,
                         &TextStyle::new(12.0).weight(Weight::Medium).truncate(tw),
                     );
                     let s_l = ui.layout_text(&sug.subtitle, &TextStyle::new(10.0).truncate(tw));
                     let block_h = t_l.size.y + 1.0 + s_l.size.y;
                     let top_y = row_r.center().y - block_h * 0.5;
                     {
-                        let accent = ui
-                            .ctx
-                            .theme
-                            .accent
-                            .ensure_contrast_on(ui.surface.darkness() > 0.5);
                         let text_col = ui.surface.text_color();
                         let sec_col = ui.surface.secondary_color();
                         let mut p = ui.painter();
                         p.fill(row_r, Corner::Radius(8.0), bg);
-                        p.icon(
-                            vec2(row_r.min.x + 14.0, row_r.center().y),
-                            13.0,
-                            icon,
-                            accent,
+                        let sug_fav = crate::ui::appearance::lookup_favicon_for_session_or_url(
+                            None,
+                            &sug.target_input,
+                            &std::collections::HashMap::new(),
+                            props.host_favicons,
                         );
+                        let ic_center = vec2(row_r.min.x + 14.0, row_r.center().y);
+                        if let Some(fav_img) = sug_fav {
+                            p.image(
+                                Rect::from_center_size(ic_center, Vec2::splat(13.5)),
+                                Corner::Radius(3.5),
+                                fav_img,
+                                rect(0.0, 0.0, 1.0, 1.0),
+                                Color::WHITE,
+                            );
+                        } else {
+                            p.icon(ic_center, 13.0, icon, icon_col);
+                        }
                         p.text(vec2(row_r.min.x + 28.0, top_y), &t_l, text_col);
                         p.text(
                             vec2(row_r.min.x + 28.0, top_y + t_l.size.y + 1.0),
@@ -1013,9 +1171,16 @@ pub fn render_nav_bar(
                     }
                     if resp.clicked {
                         *url_input = sug.target_input.clone();
-                        commands.push(AppCommand::NavigateActive {
-                            input: sug.target_input.clone(),
-                        });
+                        if let Some(cid) = sug.container_id {
+                            commands.push(AppCommand::OpenBookmark {
+                                url: sug.target_input.clone(),
+                                container_id: cid,
+                            });
+                        } else {
+                            commands.push(AppCommand::NavigateActive {
+                                input: sug.target_input.clone(),
+                            });
+                        }
                         ui.ctx.set_focus(None);
                     }
                 }
@@ -1030,6 +1195,9 @@ pub fn render_nav_bar(
             AdblockPopupInfo {
                 id_source: "aether-adblock-popup",
                 adblock_enabled: props.adblock_enabled,
+                spoof_enabled: props.adblock_spoof_enabled,
+                active_host: props.active_site_host.as_deref(),
+                site_paused: props.site_adblock_paused,
                 blocked_ads_count: props.blocked_ads_count,
                 rule_count: props.adblock_rule_count,
                 custom_rule_count: props.custom_adblock_count,
@@ -1094,6 +1262,7 @@ pub fn render_top_tab_strip(
     strip_rect: Rect,
     state: &AppState,
     tab_favicons: &HashMap<String, ImageId>,
+    host_favicons: &HashMap<String, ImageId>,
 ) -> (Vec<AppCommand>, Rect, bool) {
     let mut commands = Vec::new();
     let mut popup_open = false;
@@ -1170,7 +1339,7 @@ pub fn render_top_tab_strip(
                     .height(ui.max_rect.height())
                     .fade(6.0, 6.0)
                     .show(ui, |ui| {
-                        ui.spacing = 5.0;
+                        ui.spacing = 6.0;
 
                         // 1. Compact Pinned App Icon Chips at the start of the Top Tab Strip.
                         for (idx, tab) in &pinned_tabs {
@@ -1197,7 +1366,12 @@ pub fn render_top_tab_strip(
                             } else {
                                 ui.surface.text_color().alpha(0.14)
                             };
-                            let fav = tab_favicons.get(&tab.id).copied();
+                            let fav = crate::ui::appearance::lookup_favicon_for_session_or_url(
+                                Some(&tab.id),
+                                &tab.url,
+                                tab_favicons,
+                                host_favicons,
+                            );
                             let pin_fg = if is_active {
                                 accent
                             } else {
@@ -1356,6 +1530,7 @@ pub fn render_top_tab_strip(
                             state: &AppState,
                             active_ws: &str,
                             tab_favicons: &HashMap<String, ImageId>,
+                            host_favicons: &HashMap<String, ImageId>,
                             pill_w: f32,
                             pill_h: f32,
                             commands: &mut Vec<AppCommand>,
@@ -1444,7 +1619,12 @@ pub fn render_top_tab_strip(
                                     })
                                     .truncate(tw),
                             );
-                            let fav = tab_favicons.get(&tab.id).copied();
+                            let fav = crate::ui::appearance::lookup_favicon_for_session_or_url(
+                                Some(&tab.id),
+                                &tab.url,
+                                tab_favicons,
+                                host_favicons,
+                            );
                             let spin_angle = (ui.ctx.time as f32) * 5.2;
                             if tab.load_state == TabLoadState::Loading {
                                 ui.ctx.request_repaint();
@@ -1480,16 +1660,20 @@ pub fn render_top_tab_strip(
                                     || tab.load_state == TabLoadState::Crashed
                                 {
                                     p.icon(icon_c, 12.0, Icon::Warning, Color::RED);
-                                } else if tab.suspended {
-                                    p.icon(icon_c, 12.0, Icon::Moon, muted);
                                 } else if let Some(img) = fav {
                                     p.image(
                                         Rect::from_center_size(icon_c, Vec2::splat(13.0)),
                                         Corner::Radius(3.0),
                                         img,
                                         rect(0.0, 0.0, 1.0, 1.0),
-                                        Color::WHITE,
+                                        if tab.suspended {
+                                            Color::WHITE.alpha(0.62)
+                                        } else {
+                                            Color::WHITE
+                                        },
                                     );
+                                } else if tab.suspended {
+                                    p.icon(icon_c, 12.0, Icon::Moon, muted);
                                 } else {
                                     p.icon(
                                         icon_c,
@@ -2005,6 +2189,7 @@ pub fn render_top_tab_strip(
                                         state,
                                         AsRef::<str>::as_ref(&active_ws),
                                         tab_favicons,
+                                        host_favicons,
                                         pill_w,
                                         pill_h,
                                         &mut commands,
@@ -2027,6 +2212,7 @@ pub fn render_top_tab_strip(
                                     state,
                                     AsRef::<str>::as_ref(&active_ws),
                                     tab_favicons,
+                                    host_favicons,
                                     pill_w,
                                     pill_h,
                                     &mut commands,

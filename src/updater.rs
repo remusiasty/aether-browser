@@ -50,6 +50,8 @@ pub struct UpdaterUiState {
     pub checking: bool,
     pub downloading: bool,
     pub download_progress: Option<(u64, Option<u64>)>,
+    pub source_updating: bool,
+    pub source_status: Option<String>,
     pub result: Option<UpdateCheckResult>,
     pub downloaded_installer: Option<PathBuf>,
     pub status_message: Option<String>,
@@ -141,6 +143,111 @@ pub fn is_trusted_github_asset_url(raw: &str) -> bool {
         || lower.starts_with("https://objects.githubusercontent.com/")
         || lower.starts_with("https://release-assets.githubusercontent.com/")
         || lower.starts_with("https://github-releases.githubusercontent.com/")
+}
+
+/// Returns the GitHub HTTPS zip archive URL for updating a source branch (`dev` or `beta`).
+pub fn branch_source_archive_url(branch: &str) -> String {
+    format!("{REPO_URL}/archive/refs/heads/{branch}.zip")
+}
+
+/// Validates that a source-archive download URL points strictly to our GitHub branch archive over HTTPS.
+pub fn is_trusted_github_source_archive_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://github.com/remusiasty/aether-browser/archive/refs/heads/")
+        && lower.ends_with(".zip")
+}
+
+/// Returns whether `dir` looks like an Aether Browser Rust source checkout (`Cargo.toml` for `aether-browser`).
+pub fn is_aether_source_dir(dir: &Path) -> bool {
+    let toml = dir.join("Cargo.toml");
+    if !toml.is_file() {
+        return false;
+    }
+    std::fs::read_to_string(toml)
+        .map(|s| s.contains("name = \"aether-browser\""))
+        .unwrap_or(false)
+}
+
+/// Default managed source checkout/archive folder under `%LOCALAPPDATA%\AetherBrowser\source\<branch>`.
+pub fn default_managed_source_dir(branch: &str) -> PathBuf {
+    crate::platform::app_data_dir().join("source").join(branch)
+}
+
+/// Detects an existing local Aether Browser source repository (`git` + `Cargo.toml`) or managed checkout.
+pub fn detect_source_repo_dir(preferred: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if is_aether_source_dir(&p) {
+            return Some(p);
+        }
+    }
+    let mut seeds = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        seeds.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        seeds.push(dir.to_path_buf());
+    }
+    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+        seeds.push(PathBuf::from(manifest));
+    }
+    for seed in seeds {
+        let mut cur: Option<&Path> = Some(seed.as_path());
+        for _ in 0..6 {
+            let Some(dir) = cur else { break };
+            if dir.join(".git").exists() && is_aether_source_dir(dir) {
+                return Some(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+fn run_hidden_command_capture(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> Result<(bool, String, String), String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed invoking {program}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Ok((out.status.success(), stdout, stderr))
+}
+
+/// Reads `(branch, full_sha)` from a local git repository without flashing a console window.
+pub fn current_local_git_head(repo_dir: &Path) -> Option<(String, String)> {
+    if !repo_dir.join(".git").exists() {
+        return None;
+    }
+    let (ok_b, branch, _) = run_hidden_command_capture(
+        "git",
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+        Some(repo_dir),
+    )
+    .ok()?;
+    let (ok_s, sha, _) =
+        run_hidden_command_capture("git", &["rev-parse", "HEAD"], Some(repo_dir)).ok()?;
+    if ok_b && ok_s && !sha.is_empty() {
+        Some((branch, sha))
+    } else {
+        None
+    }
 }
 
 fn api_release_to_info(api: ApiRelease) -> GitHubReleaseInfo {
@@ -277,10 +384,21 @@ pub fn parse_github_main_commit_json(
     })
 }
 
-/// Checks GitHub Releases (filtered by `channel`) AND the selected GitHub branch head (`dev`, `beta`, or `main`).
+/// Checks GitHub Releases (for Stable `main`) or source branch head (for `Dev` and `Beta`).
+#[allow(dead_code)]
 pub fn check_github_updates(
     channel: UpdateChannel,
     last_known_sha: Option<&str>,
+) -> UpdateCheckResult {
+    check_github_updates_with_source(channel, last_known_sha, None)
+}
+
+/// Checks GitHub Releases (for Stable `main`) or source branch head (`Dev` / `Beta`)
+/// using an optional user-selected `preferred_source_dir`.
+pub fn check_github_updates_with_source(
+    channel: UpdateChannel,
+    last_known_sha: Option<&str>,
+    preferred_source_dir: Option<&str>,
 ) -> UpdateCheckResult {
     let checked_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -293,105 +411,110 @@ pub fn check_github_updates(
     let mut release_note = String::new();
     let mut err_notes: Vec<String> = Vec::new();
 
-    // First inspect channel-filtered releases list so Dev/Beta/Stable pick the highest match cleanly.
-    match http_get_bytes(
-        REPO_API_RELEASES_LIST,
-        "application/vnd.github+json",
-        512 * 1024,
-    ) {
-        Ok((200, rbody)) => {
-            if let Ok(rstr) = String::from_utf8(rbody) {
-                match parse_github_releases_best(&rstr, channel) {
-                    Ok(Some(rel)) => {
-                        update_available = is_newer_version(&rel.clean_version, APP_VERSION);
-                        release_note = if update_available {
-                            format!(
-                                "New {} Release {} available (current {APP_VERSION})",
-                                channel.display_label(),
-                                rel.tag_name
-                            )
-                        } else {
-                            format!(
-                                "Up to date on v{APP_VERSION} ({} release: {})",
-                                channel.display_label(),
-                                rel.tag_name
-                            )
-                        };
-                        latest_release = Some(rel);
-                    }
-                    Ok(None) => {}
-                    Err(e) => err_notes.push(e),
-                }
-            }
-        }
-        Ok((404, _)) => {}
-        Ok((status, _)) => err_notes.push(format!("GitHub Releases API returned HTTP {status}")),
-        Err(e) => err_notes.push(format!("Release check failed: {e}")),
-    }
-
-    // Also probe `/releases/latest` when on Stable if list yielded nothing.
-    if latest_release.is_none()
-        && channel == UpdateChannel::Main
-        && let Ok((200, body)) = http_get_bytes(
-            REPO_API_RELEASES_LATEST,
+    if !channel.is_source_channel() {
+        // Stable (`main`) uses binary GitHub Releases / installers.
+        match http_get_bytes(
+            REPO_API_RELEASES_LIST,
             "application/vnd.github+json",
             512 * 1024,
-        )
-        && let Ok(s) = String::from_utf8(body)
-        && let Ok(rel) = parse_github_release_json(&s)
-        && channel.allows_release(&rel.clean_version, rel.prerelease)
-    {
-        update_available = is_newer_version(&rel.clean_version, APP_VERSION);
-        release_note = if update_available {
-            format!(
-                "New Stable Release {} available (current {APP_VERSION})",
-                rel.tag_name
-            )
-        } else {
-            format!(
-                "Up to date on v{APP_VERSION} (latest release: {})",
-                rel.tag_name
-            )
-        };
-        latest_release = Some(rel);
-    }
+        ) {
+            Ok((200, rbody)) => {
+                if let Ok(rstr) = String::from_utf8(rbody) {
+                    match parse_github_releases_best(&rstr, channel) {
+                        Ok(Some(rel)) => {
+                            update_available = is_newer_version(&rel.clean_version, APP_VERSION);
+                            release_note = if update_available {
+                                format!(
+                                    "New {} Release {} available (current {APP_VERSION})",
+                                    channel.display_label(),
+                                    rel.tag_name
+                                )
+                            } else {
+                                format!(
+                                    "Up to date on v{APP_VERSION} ({} release: {})",
+                                    channel.display_label(),
+                                    rel.tag_name
+                                )
+                            };
+                            latest_release = Some(rel);
+                        }
+                        Ok(None) => {}
+                        Err(e) => err_notes.push(e),
+                    }
+                }
+            }
+            Ok((404, _)) => {}
+            Ok((status, _)) => {
+                err_notes.push(format!("GitHub Releases API returned HTTP {status}"))
+            }
+            Err(e) => err_notes.push(format!("Release check failed: {e}")),
+        }
 
-    // Tag fallback when no formal GitHub Release exists yet for this channel.
-    if latest_release.is_none() {
-        if let Ok((200, tbody)) =
-            http_get_bytes(REPO_API_TAGS, "application/vnd.github+json", 256 * 1024)
-            && let Ok(tstr) = String::from_utf8(tbody)
-            && let Ok(Some(newer_tag)) = parse_github_tags_newest(&tstr, APP_VERSION, channel)
+        // Also probe `/releases/latest` when on Stable if list yielded nothing.
+        if latest_release.is_none()
+            && let Ok((200, body)) = http_get_bytes(
+                REPO_API_RELEASES_LATEST,
+                "application/vnd.github+json",
+                512 * 1024,
+            )
+            && let Ok(s) = String::from_utf8(body)
+            && let Ok(rel) = parse_github_release_json(&s)
+            && channel.allows_release(&rel.clean_version, rel.prerelease)
         {
-            let clean = newer_tag
-                .trim()
-                .trim_start_matches('v')
-                .trim_start_matches('V')
-                .to_owned();
-            update_available = true;
-            release_note = format!(
-                "New {} version {newer_tag} tagged on GitHub (current {APP_VERSION}); attach a release installer or select Install Package (.exe).",
-                channel.display_label()
-            );
-            latest_release = Some(GitHubReleaseInfo {
-                tag_name: newer_tag.clone(),
-                clean_version: clean,
-                title: format!("Tag {newer_tag}"),
-                html_url: format!("{REPO_URL}/releases/tag/{newer_tag}"),
-                published_at: String::new(),
-                body: String::new(),
-                prerelease: false,
-                windows_installer_url: None,
-                windows_installer_name: None,
-            });
-        } else if release_note.is_empty() {
-            release_note = format!(
-                "No {} Releases published yet on remusiasty/aether-browser (running v{APP_VERSION}).",
-                channel.display_label()
-            );
+            update_available = is_newer_version(&rel.clean_version, APP_VERSION);
+            release_note = if update_available {
+                format!(
+                    "New Stable Release {} available (current {APP_VERSION})",
+                    rel.tag_name
+                )
+            } else {
+                format!(
+                    "Up to date on v{APP_VERSION} (latest release: {})",
+                    rel.tag_name
+                )
+            };
+            latest_release = Some(rel);
+        }
+
+        // Tag fallback when no formal GitHub Release exists yet on Stable.
+        if latest_release.is_none() {
+            if let Ok((200, tbody)) =
+                http_get_bytes(REPO_API_TAGS, "application/vnd.github+json", 256 * 1024)
+                && let Ok(tstr) = String::from_utf8(tbody)
+                && let Ok(Some(newer_tag)) = parse_github_tags_newest(&tstr, APP_VERSION, channel)
+            {
+                let clean = newer_tag
+                    .trim()
+                    .trim_start_matches('v')
+                    .trim_start_matches('V')
+                    .to_owned();
+                update_available = true;
+                release_note = format!(
+                    "New {} version {newer_tag} tagged on GitHub (current {APP_VERSION}); attach a release installer or select Install Package (.exe).",
+                    channel.display_label()
+                );
+                latest_release = Some(GitHubReleaseInfo {
+                    tag_name: newer_tag.clone(),
+                    clean_version: clean,
+                    title: format!("Tag {newer_tag}"),
+                    html_url: format!("{REPO_URL}/releases/tag/{newer_tag}"),
+                    published_at: String::new(),
+                    body: String::new(),
+                    prerelease: false,
+                    windows_installer_url: None,
+                    windows_installer_name: None,
+                });
+            } else if release_note.is_empty() {
+                release_note = format!(
+                    "No {} Releases published yet on remusiasty/aether-browser (running v{APP_VERSION}).",
+                    channel.display_label()
+                );
+            }
         }
     }
 
+    let local_head =
+        detect_source_repo_dir(preferred_source_dir).and_then(|d| current_local_git_head(&d));
     let mut main_commit = None;
     let branch_api = branch_commit_api_url(&branch_name);
     match http_get_bytes(&branch_api, "application/vnd.github+json", 512 * 1024) {
@@ -400,20 +523,37 @@ pub fn check_github_updates(
             .and_then(|s| parse_github_main_commit_json(&s, last_known_sha, BUILD_COMMIT))
         {
             Ok(commit) => {
+                if channel.is_source_channel() {
+                    let local_matches_branch = local_head.as_ref().is_some_and(|(b, sha)| {
+                        b == &branch_name && sha.eq_ignore_ascii_case(&commit.sha)
+                    });
+                    update_available = !local_matches_branch
+                        && (local_head
+                            .as_ref()
+                            .is_some_and(|(_, sha)| !sha.eq_ignore_ascii_case(&commit.sha))
+                            || commit.changed_vs_build
+                            || commit.changed_vs_last);
+                    release_note = if update_available {
+                        format!(
+                            "Source update available on '{}' ({}) — ready to pull & rebuild with Cargo.",
+                            branch_name, commit.short_sha
+                        )
+                    } else {
+                        format!(
+                            "Source branch '{}' is up to date at {} (you can rebuild from source anytime).",
+                            branch_name, commit.short_sha
+                        )
+                    };
+                }
                 main_commit = Some(commit);
             }
             Err(e) => err_notes.push(e),
         },
         Ok((404, _)) | Ok((409, _)) | Ok((422, _)) => {
-            if channel != UpdateChannel::Main {
-                if latest_release.is_none() {
-                    release_note = format!(
-                        "Branch '{branch_name}' has no commits pushed on remusiasty/aether-browser yet (running v{APP_VERSION})."
-                    );
-                } else {
-                    release_note
-                        .push_str(&format!(" • Branch '{branch_name}' has no commits yet."));
-                }
+            if channel.is_source_channel() {
+                release_note = format!(
+                    "Remote branch '{branch_name}' has no commits pushed yet on GitHub; you can still update/rebuild from your local source checkout."
+                );
             } else if latest_release.is_none() {
                 release_note = format!(
                     "No public release/branch visible for remusiasty/aether-browser (running v{APP_VERSION}; repo may be Private or have no GitHub Release yet)."
@@ -426,6 +566,12 @@ pub fn check_github_updates(
             ));
         }
         Err(e) => err_notes.push(format!("{branch_name} branch check failed: {e}")),
+    }
+
+    if channel.is_source_channel() && release_note.is_empty() {
+        release_note = format!(
+            "Source-code update channel tracking '{branch_name}' (builds with Cargo — no binary downloads)."
+        );
     }
 
     let error = (!err_notes.is_empty()).then(|| err_notes.join(" • "));
@@ -441,6 +587,329 @@ pub fn check_github_updates(
         main_commit,
         error,
     }
+}
+
+/// Prepared source-code checkout & rebuild plan for `Dev` and `Beta` channels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceUpdatePlan {
+    pub branch: String,
+    pub source_dir: PathBuf,
+    pub commit_short: String,
+    pub install_dir: Option<PathBuf>,
+    pub relaunch_exe: PathBuf,
+}
+
+#[cfg(target_os = "windows")]
+fn extract_github_source_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let stage = std::env::temp_dir().join("AetherBrowser-Source-Extract");
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage)
+        .map_err(|e| format!("Failed creating source extraction staging dir: {e}"))?;
+    let status = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
+        ])
+        .arg(zip_path)
+        .arg(&stage)
+        .status()
+        .map_err(|e| format!("Failed running source extractor: {e}"))?;
+    if !status.success() {
+        return Err("Failed extracting downloaded source archive".to_owned());
+    }
+
+    let inner = std::fs::read_dir(&stage)
+        .map_err(|e| format!("Failed reading extracted source directory: {e}"))?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| is_aether_source_dir(p))
+        .ok_or_else(|| "Downloaded GitHub source archive contained no Cargo.toml".to_owned())?;
+
+    let _ = std::fs::remove_dir_all(dest_dir);
+    if let Some(parent) = dest_dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::rename(&inner, dest_dir).is_err() {
+        copy_dir_recursive(&inner, dest_dir)?;
+        let _ = std::fs::remove_dir_all(&stage);
+    } else {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn extract_github_source_zip(_zip_path: &Path, _dest_dir: &Path) -> Result<(), String> {
+    Err("Source zip extraction is currently implemented for Windows".to_owned())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| {
+                format!("Failed copying {} -> {}: {e}", from.display(), to.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Syncs `Dev` or `Beta` source code from GitHub (via `git` or HTTPS source zip, never binary `.exe`s)
+/// and produces a rebuild/relaunch plan.
+pub fn prepare_source_update_with_progress<F>(
+    channel: UpdateChannel,
+    preferred_source_dir: Option<&str>,
+    mut on_status: F,
+) -> Result<SourceUpdatePlan, String>
+where
+    F: FnMut(&str),
+{
+    if !channel.is_source_channel() {
+        return Err(
+            "Source-code updates are enabled for Dev and Beta; Stable uses binary releases."
+                .to_owned(),
+        );
+    }
+    let branch = channel.branch_name();
+
+    on_status("Checking local Rust/Cargo toolchain…");
+    let (cargo_ok, _, cargo_err) = run_hidden_command_capture("cargo", &["--version"], None)?;
+    if !cargo_ok {
+        return Err(format!(
+            "Cargo toolchain is required to build {branch} from source ({cargo_err})"
+        ));
+    }
+
+    let managed_dir = default_managed_source_dir(branch);
+    let git_available = run_hidden_command_capture("git", &["--version"], None)
+        .map(|(ok, _, _)| ok)
+        .unwrap_or(false);
+
+    let existing_repo = detect_source_repo_dir(preferred_source_dir).or_else(|| {
+        (managed_dir.join(".git").exists() && is_aether_source_dir(&managed_dir))
+            .then_some(managed_dir.clone())
+    });
+
+    let (source_dir, commit_short) = if let Some(repo) = existing_repo {
+        if git_available {
+            on_status(&format!("Inspecting git checkout at {}…", repo.display()));
+            let (stat_ok, dirty_out, stat_err) =
+                run_hidden_command_capture("git", &["status", "--porcelain"], Some(&repo))?;
+            if !stat_ok {
+                return Err(format!("git status failed: {stat_err}"));
+            }
+            if !dirty_out.is_empty() {
+                return Err(format!(
+                    "Uncommitted local changes in {}; commit or stash them before updating branch '{branch}'.",
+                    repo.display()
+                ));
+            }
+            on_status(&format!("Fetching origin/{branch}…"));
+            let (fetch_ok, _, fetch_err) =
+                run_hidden_command_capture("git", &["fetch", "origin", branch], Some(&repo))?;
+            if !fetch_ok {
+                return Err(format!("Failed fetching origin/{branch}: {fetch_err}"));
+            }
+            let (cur_b, _) = current_local_git_head(&repo).unwrap_or_default();
+            if cur_b != branch {
+                let target_ref = format!("origin/{branch}");
+                let (chk_ok, _, chk_err) = run_hidden_command_capture(
+                    "git",
+                    &["checkout", "-B", branch, &target_ref],
+                    Some(&repo),
+                )?;
+                if !chk_ok {
+                    return Err(format!("Failed switching to {branch}: {chk_err}"));
+                }
+            } else {
+                let target_ref = format!("origin/{branch}");
+                let (ff_ok, _, ff_err) = run_hidden_command_capture(
+                    "git",
+                    &["merge", "--ff-only", &target_ref],
+                    Some(&repo),
+                )?;
+                if !ff_ok {
+                    return Err(format!("Fast-forward pull on '{branch}' failed: {ff_err}"));
+                }
+            }
+            let short = current_local_git_head(&repo)
+                .map(|(_, s)| s.chars().take(7).collect::<String>())
+                .unwrap_or_else(|| branch.to_owned());
+            (repo, short)
+        } else {
+            return Err("Git CLI not found on PATH; cannot pull existing git checkout".to_owned());
+        }
+    } else {
+        let dest = preferred_source_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(managed_dir);
+
+        if git_available {
+            on_status(&format!("Cloning GitHub '{branch}' branch via git…"));
+            if dest.exists() && !dest.join(".git").exists() {
+                let _ = std::fs::remove_dir_all(&dest);
+            }
+            let repo_git_url = format!("{REPO_URL}.git");
+            let dest_str = dest.to_string_lossy().into_owned();
+            let (clone_ok, _, clone_err) = run_hidden_command_capture(
+                "git",
+                &[
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--branch",
+                    branch,
+                    &repo_git_url,
+                    &dest_str,
+                ],
+                None,
+            )?;
+            if !clone_ok {
+                return Err(format!(
+                    "Failed cloning GitHub branch '{branch}': {clone_err}"
+                ));
+            }
+            let short = current_local_git_head(&dest)
+                .map(|(_, s)| s.chars().take(7).collect::<String>())
+                .unwrap_or_else(|| branch.to_owned());
+            (dest, short)
+        } else {
+            let archive_url = branch_source_archive_url(branch);
+            if !is_trusted_github_source_archive_url(&archive_url) {
+                return Err("Blocked untrusted source archive URL".to_owned());
+            }
+            on_status(&format!(
+                "Downloading '{branch}' source archive from GitHub…"
+            ));
+            let (status, bytes) =
+                http_get_bytes(&archive_url, "application/zip", 256 * 1024 * 1024)?;
+            if status != 200 || bytes.is_empty() {
+                return Err(format!(
+                    "GitHub source archive download for '{branch}' failed with HTTP {status}"
+                ));
+            }
+            let zip_path = std::env::temp_dir().join(format!("AetherBrowser-source-{branch}.zip"));
+            std::fs::write(&zip_path, &bytes)
+                .map_err(|e| format!("Failed saving source archive: {e}"))?;
+            on_status("Extracting source tree…");
+            extract_github_source_zip(&zip_path, &dest)?;
+            (dest, branch.to_owned())
+        }
+    };
+
+    let mut install_dir = None;
+    let mut relaunch_exe =
+        source_dir
+            .join("target")
+            .join("release")
+            .join(if cfg!(target_os = "windows") {
+                "aether-browser.exe"
+            } else {
+                "aether-browser"
+            });
+
+    #[cfg(target_os = "windows")]
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(cur_dir) = cur_exe.parent()
+    {
+        let candidate_inst = if cur_dir.join("uninstall.exe").is_file() {
+            Some(cur_dir.to_path_buf())
+        } else if cur_dir
+            .parent()
+            .is_some_and(|p| p.join("uninstall.exe").is_file())
+        {
+            cur_dir.parent().map(Path::to_path_buf)
+        } else {
+            None
+        };
+        if let Some(inst) = candidate_inst
+            && is_dir_writable_by_current_process(&inst)
+        {
+            relaunch_exe = inst.join("aether-browser.exe");
+            install_dir = Some(inst);
+        }
+    }
+
+    Ok(SourceUpdatePlan {
+        branch: branch.to_owned(),
+        source_dir,
+        commit_short,
+        install_dir,
+        relaunch_exe,
+    })
+}
+
+/// Generates a Windows batch script that waits for Aether to unlock `aether_browser_core.dll`,
+/// rebuilds from updated source via `cargo build --release`, installs if applicable, and relaunches.
+pub fn build_source_update_script(plan: &SourceUpdatePlan) -> String {
+    let src = plan.source_dir.to_string_lossy();
+    let relaunch = plan.relaunch_exe.to_string_lossy();
+    let copy_step = if let Some(ref inst) = plan.install_dir {
+        let inst_s = inst.to_string_lossy();
+        format!(
+            "copy /Y \"{src}\\target\\release\\aether-browser.exe\" \"{inst_s}\\aether-browser.exe\" >nul || goto :fail\r\n\
+copy /Y \"{src}\\target\\release\\aether_browser_core.dll\" \"{inst_s}\\aether_browser_core.dll\" >nul || goto :fail\r\n\
+if exist \"{src}\\engine\\gecko\\app\" xcopy /E /I /Y \"{src}\\engine\\gecko\\app\" \"{inst_s}\\gecko-app\" >nul || goto :fail\r\n"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "@echo off\r\n\
+title Aether Browser Source Updater ({branch} @ {commit})\r\n\
+echo Updating Aether Browser from source branch \"{branch}\" ({commit})...\r\n\
+timeout /t 2 /nobreak >nul\r\n\
+cd /d \"{src}\" || goto :fail\r\n\
+echo Building release binary and host DLL via Cargo...\r\n\
+cargo build --release --lib --bin aether-browser || goto :fail\r\n\
+{copy_step}\
+echo Build succeeded. Launching Aether Browser...\r\n\
+start \"\" \"{relaunch}\"\r\n\
+del \"%~f0\" >nul 2>&1\r\n\
+exit /b 0\r\n\
+:fail\r\n\
+echo.\r\n\
+echo Source build failed. Resolve the error above and press any key to close.\r\n\
+pause >nul\r\n\
+exit /b 1\r\n",
+        branch = plan.branch,
+        commit = plan.commit_short
+    )
+}
+
+/// Writes and launches the detached Cargo source-rebuild helper so locked DLLs can be replaced cleanly.
+#[cfg(target_os = "windows")]
+pub fn launch_source_build_and_relaunch(plan: &SourceUpdatePlan) -> Result<(), String> {
+    let script = build_source_update_script(plan);
+    let script_path =
+        std::env::temp_dir().join(format!("aether_source_update_{}.cmd", plan.branch));
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("Failed writing source updater script: {e}"))?;
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", "/D"])
+        .arg(&plan.source_dir)
+        .arg(&script_path)
+        .spawn()
+        .map_err(|e| format!("Failed starting source rebuild script: {e}"))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn launch_source_build_and_relaunch(_plan: &SourceUpdatePlan) -> Result<(), String> {
+    Err("Detached source rebuild & relaunch is currently implemented for Windows".to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -901,7 +1370,7 @@ mod tests {
         let hotfix = parse_github_release_json(hotfix_json)?;
         assert!(is_newer_version(&hotfix.clean_version, "0.1.0"));
 
-        let tags_json = r#"[{"name":"0.1.0"},{"name":"0.1.0-fix"},{"name":"0.1.2-beta"}]"#;
+        let tags_json = r#"[{"name":"0.1.0"},{"name":"0.1.0-fix"},{"name":"0.1.2-beta"},{"name":"0.1.1a-dev"},{"name":"0.1.1b-dev"}]"#;
         assert_eq!(
             parse_github_tags_newest(tags_json, "0.1.0", UpdateChannel::Main)?.as_deref(),
             Some("0.1.0-fix")
@@ -909,6 +1378,15 @@ mod tests {
         assert_eq!(
             parse_github_tags_newest(tags_json, "0.1.0", UpdateChannel::Beta)?.as_deref(),
             Some("0.1.2-beta")
+        );
+        assert_eq!(
+            parse_github_tags_newest(tags_json, "0.1.1a-dev", UpdateChannel::Dev)?.as_deref(),
+            Some("0.1.2-beta")
+        );
+        let dev_only_tags = r#"[{"name":"0.1.1-fix"},{"name":"0.1.1a-dev"},{"name":"0.1.1b-dev"}]"#;
+        assert_eq!(
+            parse_github_tags_newest(dev_only_tags, "0.1.1a-dev", UpdateChannel::Dev)?.as_deref(),
+            Some("0.1.1b-dev")
         );
 
         let releases_list_json = r#"[
@@ -997,6 +1475,39 @@ mod tests {
         assert!(!is_trusted_github_asset_url(
             "https://evil.example/setup.exe"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn validates_source_channels_archive_urls_and_build_script() -> Result<(), String> {
+        assert!(UpdateChannel::Dev.is_source_channel());
+        assert!(UpdateChannel::Beta.is_source_channel());
+        assert!(!UpdateChannel::Main.is_source_channel());
+
+        let dev_zip = branch_source_archive_url("dev");
+        assert!(is_trusted_github_source_archive_url(&dev_zip));
+        assert!(is_trusted_github_source_archive_url(
+            &branch_source_archive_url("beta")
+        ));
+        assert!(!is_trusted_github_source_archive_url(
+            "https://evil.example/archive/refs/heads/dev.zip"
+        ));
+        assert!(!is_trusted_github_source_archive_url(
+            "https://github.com/remusiasty/aether-browser/releases/download/v0.1.1/setup.exe"
+        ));
+
+        let plan = SourceUpdatePlan {
+            branch: "dev".to_owned(),
+            source_dir: PathBuf::from(r"C:\src\aether-browser"),
+            commit_short: "abc1234".to_owned(),
+            install_dir: Some(PathBuf::from(r"C:\Apps\Aether")),
+            relaunch_exe: PathBuf::from(r"C:\Apps\Aether\aether-browser.exe"),
+        };
+        let cmd = build_source_update_script(&plan);
+        assert!(cmd.contains("cargo build --release --lib --bin aether-browser"));
+        assert!(cmd.contains(r#"cd /d "C:\src\aether-browser""#));
+        assert!(cmd.contains(r#"aether_browser_core.dll"#));
+        assert!(cmd.contains(r#"start "" "C:\Apps\Aether\aether-browser.exe""#));
         Ok(())
     }
 }

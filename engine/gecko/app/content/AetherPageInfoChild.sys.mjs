@@ -2,25 +2,49 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+const { ContentDOMReference } = ChromeUtils.importESModule(
+  "resource://gre/modules/ContentDOMReference.sys.mjs"
+);
+
 export class AetherPageInfoChild extends JSWindowActorChild {
-  #sentUrl = "";
+  #sentKey = "";
+  #iconObserver = null;
   #lastCursor = "";
+  #lastHoverUrl = "";
   #lastCursorMs = 0;
+  #pendingCursorTarget = null;
+  #cursorIdleScheduled = false;
+  #lastContextDomRef = null;
 
   handleEvent(event) {
     if (event.type === "mousemove") {
       const now = event.timeStamp || Date.now();
-      if (now - this.#lastCursorMs < 32) {
+      if (now - this.#lastCursorMs < 64) {
         return;
       }
       this.#lastCursorMs = now;
-      this.#reportCursor(event.target);
+      this.#pendingCursorTarget = event.target;
+      if (!this.#cursorIdleScheduled) {
+        this.#cursorIdleScheduled = true;
+        ChromeUtils.idleDispatch(() => {
+          this.#cursorIdleScheduled = false;
+          const target = this.#pendingCursorTarget;
+          this.#pendingCursorTarget = null;
+          if (target) {
+            this.#reportCursor(target);
+          }
+        });
+      }
       return;
     }
     if (event.type === "mouseleave") {
       if (this.#lastCursor !== "default") {
         this.#lastCursor = "default";
         this.sendAsyncMessage("Aether:Cursor", "default");
+      }
+      if (this.#lastHoverUrl !== "") {
+        this.#lastHoverUrl = "";
+        this.sendAsyncMessage("Aether:HoverUrl", "");
       }
       return;
     }
@@ -39,8 +63,30 @@ export class AetherPageInfoChild extends JSWindowActorChild {
       event.type === "DOMContentLoaded" ||
       event.type === "pageshow"
     ) {
+      this.#ensureIconObserver();
       this.#reportIcon();
     }
+  }
+
+  #ensureIconObserver() {
+    try {
+      if (this.#iconObserver || this.browsingContext?.parent) {
+        return;
+      }
+      const doc = this.document;
+      const head = doc?.head;
+      const MO = doc?.defaultView?.MutationObserver;
+      if (!head || !MO) {
+        return;
+      }
+      this.#iconObserver = new MO(() => this.#reportIcon());
+      this.#iconObserver.observe(head, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["href", "rel"],
+      });
+    } catch (e) {}
   }
 
   receiveMessage(message) {
@@ -51,6 +97,8 @@ export class AetherPageInfoChild extends JSWindowActorChild {
           docShell.doCommand(String(message.data || ""));
         }
       } catch (e) {}
+    } else if (message.name === "Aether:GetInspectTarget") {
+      return this.#lastContextDomRef || null;
     }
     return null;
   }
@@ -62,6 +110,11 @@ export class AetherPageInfoChild extends JSWindowActorChild {
         return;
       }
       const el = target?.nodeType === 1 ? target : target?.parentElement;
+      try {
+        this.#lastContextDomRef = el ? ContentDOMReference.get(el) : null;
+      } catch (e) {
+        this.#lastContextDomRef = null;
+      }
       const linkEl = el?.closest?.("a[href]");
       const imgEl = el?.closest?.("img");
       const mediaEl = el?.closest?.("video, audio");
@@ -79,6 +132,7 @@ export class AetherPageInfoChild extends JSWindowActorChild {
         selectionText: sel.slice(0, 600),
         isEditable: Boolean(editEl),
         frameUrl: String(doc.location.href || ""),
+        domReference: this.#lastContextDomRef || null,
       });
     } catch (e) {}
   }
@@ -87,7 +141,17 @@ export class AetherPageInfoChild extends JSWindowActorChild {
     try {
       const el = target?.nodeType === 1 ? target : target?.parentElement;
       if (!el) {
+        if (this.#lastHoverUrl !== "") {
+          this.#lastHoverUrl = "";
+          this.sendAsyncMessage("Aether:HoverUrl", "");
+        }
         return;
+      }
+      const linkEl = el.closest?.("a[href]");
+      const hoverUrl = String(linkEl?.href || "");
+      if (hoverUrl !== this.#lastHoverUrl) {
+        this.#lastHoverUrl = hoverUrl;
+        this.sendAsyncMessage("Aether:HoverUrl", hoverUrl);
       }
       const win = el.ownerGlobal;
       let cursor = win ? String(win.getComputedStyle(el).cursor || "auto") : "auto";
@@ -128,22 +192,40 @@ export class AetherPageInfoChild extends JSWindowActorChild {
       if (proto !== "http:" && proto !== "https:") {
         return;
       }
-      let iconHref = "";
-      const links = doc.querySelectorAll(
-        'link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]'
+      const urls = [];
+      const pushUnique = (u) => {
+        if (u && typeof u === "string" && !urls.includes(u)) {
+          urls.push(u);
+        }
+      };
+      const links = Array.from(
+        doc.querySelectorAll(
+          'link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]'
+        )
       );
+      // Prefer PNG/ICO before SVG/touch icons, while still keeping SVG fallback for modern sites like GitHub.
+      links.sort((a, b) => {
+        const score = (el) => {
+          const href = String(el.href || "").toLowerCase();
+          const rel = String(el.rel || "").toLowerCase();
+          if (rel.includes("apple-touch-icon")) return 3;
+          if (href.includes(".svg") || String(el.type || "").includes("svg")) return 2;
+          return 0;
+        };
+        return score(a) - score(b);
+      });
       for (const link of links) {
         if (link.href) {
-          iconHref = link.href;
-          break;
+          pushUnique(link.href);
         }
       }
-      if (!iconHref && doc.location.origin && doc.location.origin !== "null") {
-        iconHref = `${doc.location.origin}/favicon.ico`;
+      if (doc.location.origin && doc.location.origin !== "null") {
+        pushUnique(`${doc.location.origin}/favicon.ico`);
       }
-      if (iconHref && iconHref !== this.#sentUrl) {
-        this.#sentUrl = iconHref;
-        this.sendAsyncMessage("Aether:IconUrl", iconHref);
+      const key = urls.join("|");
+      if (urls.length > 0 && key !== this.#sentKey) {
+        this.#sentKey = key;
+        this.sendAsyncMessage("Aether:IconUrl", JSON.stringify(urls));
       }
     } catch (e) {}
   }

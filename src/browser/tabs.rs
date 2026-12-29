@@ -61,6 +61,7 @@ pub struct Tab {
     pub load_state: TabLoadState,
     pub last_error: Option<String>,
     pub scroll_y: i64,
+    pub zoom_level: f32,
     pub last_active_at: Instant,
 }
 
@@ -86,6 +87,7 @@ impl Tab {
             load_state: TabLoadState::Idle,
             last_error: None,
             scroll_y: 0,
+            zoom_level: 1.0,
             last_active_at: Instant::now(),
         }
     }

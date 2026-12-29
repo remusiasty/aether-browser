@@ -3,6 +3,10 @@ use std::collections::BTreeMap;
 
 pub type SessionId = String;
 
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MouseButtonKind {
     Left,
@@ -38,6 +42,27 @@ pub struct GeckoContainerSpec {
     pub color: String,
     pub icon: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdblockRedirectRule {
+    pub pattern: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdblockScriptletRule {
+    pub domains: Vec<String>,
+    pub exclude_domains: Vec<String>,
+    pub scriptlet: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdblockCosmeticRule {
+    pub domains: Vec<String>,
+    pub exclude_domains: Vec<String>,
+    pub selector: String,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionInfo {
     pub id: String,
@@ -72,6 +97,8 @@ pub enum EngineCommand {
         extension_id: Option<String>,
         #[serde(default)]
         dark_mode: bool,
+        #[serde(default)]
+        adopted_browser_id: Option<String>,
     },
     DestroySession {
         session_id: SessionId,
@@ -98,6 +125,10 @@ pub enum EngineCommand {
         width: u32,
         height: u32,
         scale_factor: f32,
+    },
+    SetZoom {
+        session_id: SessionId,
+        zoom: f64,
     },
     SetFocus {
         session_id: SessionId,
@@ -165,9 +196,19 @@ pub enum EngineCommand {
     },
     SetAdblockRules {
         enabled: bool,
+        #[serde(default = "default_true_bool")]
+        spoof_enabled: bool,
         block_domains: Vec<String>,
         allow_domains: Vec<String>,
+        #[serde(default)]
+        site_allow_domains: Vec<String>,
         url_substrings: Vec<String>,
+        #[serde(default)]
+        redirect_rules: Vec<AdblockRedirectRule>,
+        #[serde(default)]
+        scriptlet_rules: Vec<AdblockScriptletRule>,
+        #[serde(default)]
+        cosmetic_rules: Vec<AdblockCosmeticRule>,
     },
     ClearBrowsingData {
         history: bool,
@@ -219,6 +260,28 @@ pub enum EngineCommand {
         origin: String,
         permission: String,
         decision: String,
+    },
+    FindInPage {
+        session_id: SessionId,
+        query: String,
+        find_next: bool,
+        backwards: bool,
+        case_sensitive: bool,
+    },
+    CloseFindInPage {
+        session_id: SessionId,
+    },
+    OpenDevTools {
+        target_session_id: SessionId,
+        devtools_session_id: SessionId,
+        tool_id: String,
+        inspect_element: bool,
+        width: u32,
+        height: u32,
+        dark_mode: bool,
+    },
+    CloseDevTools {
+        devtools_session_id: SessionId,
     },
     Shutdown,
 }
@@ -342,6 +405,29 @@ pub enum EngineEvent {
         session_id: SessionId,
         cursor: String,
     },
+    HoverUrlChanged {
+        session_id: SessionId,
+        url: String,
+    },
+    OpenTabRequested {
+        url: String,
+        #[serde(default = "default_true_bool")]
+        active: bool,
+        #[serde(default)]
+        private_mode: bool,
+        #[serde(default)]
+        user_context_id: u32,
+        #[serde(default)]
+        pending_browser_id: String,
+    },
+    FindResult {
+        session_id: SessionId,
+        query: String,
+        current: u32,
+        total: i32,
+        found: bool,
+        wrapped: bool,
+    },
     ContextMenuRequested {
         session_id: SessionId,
         link_url: String,
@@ -437,6 +523,45 @@ mod tests {
                 assert_eq!(selection_text, "hello");
             }
             _ => panic!("unexpected context event"),
+        }
+
+        let adb_cmd = EngineCommand::SetAdblockRules {
+            enabled: true,
+            spoof_enabled: true,
+            block_domains: vec!["doubleclick.net".to_owned()],
+            allow_domains: Vec::new(),
+            site_allow_domains: vec!["example.com".to_owned()],
+            url_substrings: vec!["/ads.js".to_owned()],
+            redirect_rules: vec![AdblockRedirectRule {
+                pattern: "/ads.js".to_owned(),
+                target: "noop-js".to_owned(),
+            }],
+            scriptlet_rules: vec![AdblockScriptletRule {
+                domains: Vec::new(),
+                exclude_domains: Vec::new(),
+                scriptlet: "set-constant".to_owned(),
+                args: vec!["canRunAds".to_owned(), "true".to_owned()],
+            }],
+            cosmetic_rules: vec![AdblockCosmeticRule {
+                domains: vec!["example.org".to_owned()],
+                exclude_domains: Vec::new(),
+                selector: ".adblock-modal".to_owned(),
+            }],
+        };
+        let adb_json = serde_json::to_string(&adb_cmd)?;
+        let decoded_adb: EngineCommand = serde_json::from_str(&adb_json)?;
+        match decoded_adb {
+            EngineCommand::SetAdblockRules {
+                spoof_enabled,
+                site_allow_domains,
+                redirect_rules,
+                ..
+            } => {
+                assert!(spoof_enabled);
+                assert_eq!(site_allow_domains, vec!["example.com"]);
+                assert_eq!(redirect_rules[0].target, "noop-js");
+            }
+            _ => panic!("unexpected adblock cmd"),
         }
         Ok(())
     }

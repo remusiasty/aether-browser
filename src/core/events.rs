@@ -1,6 +1,6 @@
 use crate::config::{
     AppearanceMode, BrowserSettings, CustomSearchAlias, DownloadsSettings, FlagOverride,
-    GlassSettings, PrivacySettings, SidebarSection,
+    GlassSettings, PrivacySettings, ShortcutAction, ShortcutBinding, SidebarSection,
 };
 
 /// Specific section anchor to reveal & focus inside `aether://settings`.
@@ -105,16 +105,22 @@ pub enum AppCommand {
         workspace_id: String,
         container_id: u32,
     },
-    SetWorkspaceProfile {
-        workspace_id: String,
-        profile_name: String,
-    },
     DeleteWorkspace {
         workspace_id: String,
     },
     AddContainer {
         name: String,
         color_hex: String,
+        emoji: String,
+        icon_key: String,
+        assigned_profile: String,
+    },
+    UpdateContainer {
+        id: u32,
+        name: String,
+        color_hex: String,
+        emoji: String,
+        icon_key: String,
         assigned_profile: String,
     },
     RemoveContainer {
@@ -133,6 +139,9 @@ pub enum AppCommand {
     SwitchProfile {
         profile_id: String,
     },
+    DeleteProfile {
+        profile_id: String,
+    },
     RestoreLastClosedTab,
     RestoreClosedTabAt {
         rev_index: usize,
@@ -147,6 +156,10 @@ pub enum AppCommand {
     },
     StopLoading,
     ToggleBookmarkActive,
+    OpenBookmark {
+        url: String,
+        container_id: u32,
+    },
     ToggleSidebar,
     SetSidebarEnabled(bool),
     SetSidebarWidth(f32),
@@ -157,6 +170,11 @@ pub enum AppCommand {
     AddWebPanel {
         name: String,
         url: String,
+        container_id: u32,
+    },
+    SetWebPanelContainer {
+        panel_id: String,
+        container_id: u32,
     },
     RemoveWebPanel {
         panel_id: String,
@@ -223,6 +241,8 @@ pub enum AppCommand {
     UpdateBrowserSettings(BrowserSettings),
     UpdatePrivacySettings(PrivacySettings),
     SetAdblockEnabled(bool),
+    SetAdblockSpoofEnabled(bool),
+    ToggleAdblockSiteException(String),
     AddCustomAdblockRule(String),
     RemoveCustomAdblockRule(usize),
     UpdateDownloadsSettings(DownloadsSettings),
@@ -272,6 +292,43 @@ pub enum AppCommand {
     CheckForUpdates,
     DownloadAndInstallUpdate,
     InstallUpdateFromFile,
+    UpdateFromSource,
+    BrowseSourceRepoDir,
     SetAutoCheckUpdates(bool),
     SetUpdateChannel(crate::config::UpdateChannel),
+    OpenFindBar,
+    ToggleFindBar,
+    CloseFindBar,
+    UpdateFindQuery(String),
+    FindNext {
+        backwards: bool,
+    },
+    ToggleFindCaseSensitive,
+    OpenDevTools {
+        tool_id: String,
+        inspect_element: bool,
+    },
+    CloseDevTools,
+    ToggleDevToolsDock,
+    ResizeDevTools {
+        split_ratio: f32,
+    },
+    SetDeveloperMode(bool),
+    ViewPageSource,
+    CycleTab {
+        backwards: bool,
+    },
+    SwitchToTabIndex(usize),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ToggleFullscreen,
+    GoHome,
+    TogglePinActiveTab,
+    UpdateShortcut {
+        action: ShortcutAction,
+        binding: ShortcutBinding,
+    },
+    ResetShortcut(ShortcutAction),
+    ResetAllShortcuts,
 }

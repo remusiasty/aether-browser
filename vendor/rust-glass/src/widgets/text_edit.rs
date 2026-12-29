@@ -343,8 +343,8 @@ impl Widget for TextEdit<'_> {
                             l.hit(vec2(x, y))
                         })
                     }
-                    Key::Home | Key::Up => Some(line_start(self.text, e.cursor, k == Key::Up)),
-                    Key::End | Key::Down => Some(line_end(self.text, e.cursor, k == Key::Down)),
+                    Key::Home => Some(line_start(self.text, e.cursor, true)),
+                    Key::End => Some(line_end(self.text, e.cursor, false)),
                     _ => None,
                 };
                 if let Some(to) = moved {

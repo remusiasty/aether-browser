@@ -1,12 +1,17 @@
 [package]
 name = "aether-browser"
-version = "0.1.1-fix"
+version = "0.1.1-dev.2"
 edition = "2024"
 authors = ["remusiasty"]
 repository = "https://github.com/remusiasty/aether-browser"
 description = "Cross-platform desktop web browser written primarily in Rust and powered by Mozilla Gecko"
 license = "MPL-2.0"
 default-run = "aether-browser"
+
+[lib]
+name = "aether_browser_core"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
 
 [[bin]]
 name = "aether-browser"
@@ -40,6 +45,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -65,3 +78,11 @@ unsafe_op_in_unsafe_fn = "warn"
 [lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[package.metadata.aether]
+display_version = "0.1.1b-dev"

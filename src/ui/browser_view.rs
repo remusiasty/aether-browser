@@ -1,14 +1,17 @@
 use crate::browser::{
     ButtonAction, EngineCommand, EngineStatus, KeyAction, MouseButtonKind, TabLoadState,
 };
-use crate::core::{AppCommand, PageContextMenuState};
-use crate::platform::RawFrame;
+use crate::core::{AppCommand, DevToolsPaneState, FindBarState, PageContextMenuState};
+use crate::platform::PendingFrame;
+#[cfg(target_os = "windows")]
+use crate::platform::dxgi::DxgiFrameImporter;
 use rust_glass::input::{Key, Modifiers};
 use rust_glass::material::Corner;
 use rust_glass::paint::ImageId;
 use rust_glass::prelude::*;
 use rust_glass::widgets::menu::MenuItem;
 use rust_glass::widgets::popup::{PopupFrom, popup_from, popup_shown};
+use rust_glass::widgets::text_edit::{TextEdit, focus_and_select_all};
 use std::collections::HashMap;
 
 /// Tracks persistent GPU texture handles per Gecko session with LRU VRAM bounding and zero-copy uploads.
@@ -31,11 +34,12 @@ impl SessionImageCache {
         }
     }
 
-    pub fn sync_frame(
+    pub fn sync_pending_frame(
         &mut self,
         ctx: &mut Context,
         session_id: &str,
-        frame: &mut RawFrame,
+        frame: &mut PendingFrame,
+        #[cfg(target_os = "windows")] dxgi: &mut DxgiFrameImporter,
     ) -> ImageId {
         self.use_tick = self.use_tick.wrapping_add(1);
         let tick = self.use_tick;
@@ -47,13 +51,42 @@ impl SessionImageCache {
                 (id, 0, tick)
             });
         entry.2 = tick;
-        if entry.1 != frame.seq && !frame.bgra.is_empty() {
-            entry.1 = frame.seq;
-            // Move pixels zero-copy into GPU upload buffer so idle CPU RAM stays near zero.
-            let pixels = std::mem::take(&mut frame.bgra);
-            ctx.update_image_bgra(entry.0, frame.width, frame.height, pixels);
+        let id = entry.0;
+        match frame {
+            PendingFrame::Full(raw) => {
+                if entry.1 != raw.seq && !raw.bgra.is_empty() {
+                    entry.1 = raw.seq;
+                    let pixels = std::mem::take(&mut raw.bgra);
+                    ctx.update_image_bgra(id, raw.width, raw.height, pixels);
+                }
+            }
+            PendingFrame::Dirty {
+                seq,
+                full_w,
+                full_h,
+                dirty,
+                bgra,
+            } => {
+                if entry.1 != *seq && !bgra.is_empty() {
+                    entry.1 = *seq;
+                    let pixels = std::mem::take(bgra);
+                    ctx.update_image_bgra_rect(
+                        id, *full_w, *full_h, dirty.x, dirty.y, dirty.w, dirty.h, pixels,
+                    );
+                }
+            }
+            PendingFrame::Dxgi(meta) => {
+                #[cfg(target_os = "windows")]
+                {
+                    if entry.1 != meta.seq && dxgi.import_and_schedule(ctx, session_id, id, meta) {
+                        entry.1 = meta.seq;
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = meta;
+            }
         }
-        entry.0
+        id
     }
 
     /// Evict least-recently-used inactive session textures beyond `max_keep` to cap GPU VRAM.
@@ -86,13 +119,14 @@ impl SessionImageCache {
 pub struct BrowserViewportProps<'a> {
     pub rect: Rect,
     pub engine_status: &'a EngineStatus,
-    pub current_frame: Option<&'a mut RawFrame>,
+    pub current_frame: Option<&'a mut PendingFrame>,
     pub load_state: TabLoadState,
     pub last_error: Option<&'a str>,
     pub page_url: Option<&'a str>,
     pub session_id: Option<&'a str>,
     pub is_loading: bool,
     pub hover_cursor: &'a str,
+    pub hover_url: &'a str,
     pub glass_active: bool,
     pub overlays_open: bool,
     pub blocked_rects: &'a [Rect],
@@ -136,6 +170,7 @@ pub fn render_browser_viewport(
     ctx: &mut Context,
     props: BrowserViewportProps<'_>,
     image_cache: &mut SessionImageCache,
+    #[cfg(target_os = "windows")] dxgi: &mut DxgiFrameImporter,
 ) -> (Vec<EngineCommand>, Vec<AppCommand>, Id) {
     let mut cmds = Vec::new();
     let mut app_cmds = Vec::new();
@@ -159,7 +194,13 @@ pub fn render_browser_viewport(
         .pointer
         .is_none_or(|p| !pointer_blocked(p, &props));
     let image_id = match (props.session_id, props.current_frame) {
-        (Some(sid), Some(frame)) => Some(image_cache.sync_frame(ctx, sid, frame)),
+        (Some(sid), Some(frame)) => Some(image_cache.sync_pending_frame(
+            ctx,
+            sid,
+            frame,
+            #[cfg(target_os = "windows")]
+            dxgi,
+        )),
         _ => None,
     };
     if !vp_overlays
@@ -185,7 +226,7 @@ pub fn render_browser_viewport(
     let load_phase = (ctx.time as f32 * 0.85).fract();
     let load_col = ctx.theme.accent.alpha(0.92);
     if is_loading && vp_rect.width() > 60.0 {
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 
     {
@@ -210,6 +251,47 @@ pub fn render_browser_viewport(
             }
         }
         p.stroke(vp_rect, corner, 1.0, border_col);
+    }
+
+    if !props.hover_url.is_empty() && vp_rect.width() > 140.0 && vp_rect.height() > 60.0 {
+        let hover_layer = ctx.layer(Id::new("gecko-hover-link-layer"), Order::Popup);
+        let dark = ctx.theme.dark;
+        let max_pill_w = (vp_rect.width() * 0.56).clamp(140.0, 620.0);
+        let text_l = ctx.text.layout(
+            props.hover_url,
+            &TextStyle::new(11.5)
+                .weight(Weight::Medium)
+                .truncate((max_pill_w - 20.0).max(40.0)),
+        );
+        let pill_w = (text_l.size.x + 20.0).clamp(64.0, max_pill_w);
+        let pill_r = Rect::from_min_size(
+            vec2(vp_rect.min.x + 8.0, vp_rect.max.y - 28.0),
+            vec2(pill_w, 22.0),
+        );
+        let (pill_bg, pill_border, pill_fg) = if dark {
+            (
+                Color::rgba(0.08, 0.10, 0.14, 0.92),
+                Color::white(0.18),
+                Color::gray(0.92),
+            )
+        } else {
+            (
+                Color::rgba(0.97, 0.98, 0.99, 0.95),
+                Color::gray(0.75),
+                Color::gray(0.12),
+            )
+        };
+        let mut hp = ctx.painter(hover_layer, pill_r.expand(2.0));
+        hp.fill(pill_r, Corner::Radius(7.0), pill_bg);
+        hp.stroke(pill_r, Corner::Radius(7.0), 1.0, pill_border);
+        hp.text(
+            vec2(
+                pill_r.min.x + 10.0,
+                pill_r.min.y + ((pill_r.height() - text_l.size.y) * 0.5).max(1.0),
+            ),
+            &text_l,
+            pill_fg,
+        );
     }
 
     if image_id.is_none() || show_error_card {
@@ -518,17 +600,607 @@ pub fn render_webpage_context_menu(
                 notice: "Copied page URL".to_owned(),
             });
         }
+        ui.separator();
+        if !menu.page_url.is_empty()
+            && !menu.page_url.starts_with("view-source:")
+            && ui
+                .add(MenuItem::new("View Page Source (Ctrl+U)").icon(Icon::File))
+                .clicked
+        {
+            ui.ctx.set_popup(menu_id, false);
+            cmds.push(AppCommand::ViewPageSource);
+        }
+        if ui
+            .add(MenuItem::new("Inspect Element").icon(Icon::Sliders))
+            .clicked
+        {
+            ui.ctx.set_popup(menu_id, false);
+            cmds.push(AppCommand::OpenDevTools {
+                tool_id: "inspector".to_owned(),
+                inspect_element: true,
+            });
+        }
     });
 
     let open = popup_shown(ctx, menu_id) || ctx.popup_open(menu_id);
     (cmds, open)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct DevToolsLayout {
+    pub page_rect: Rect,
+    pub header_rect: Rect,
+    pub dev_rect: Rect,
+    pub target_page_rect: Rect,
+    pub target_dev_rect: Rect,
+    pub splitter_rect: Rect,
+    pub clip_rect: Rect,
+    pub reveal_t: f32,
+}
+
+fn clamp_rect_to(r: Rect, bounds: Rect) -> Rect {
+    let min = r.min.max(bounds.min);
+    let max = r.max.min(bounds.max).max(min);
+    Rect { min, max }
+}
+
+/// Computes animated page, header, and DevTools rectangles inside `total` using sidebar-style reveal `reveal_t`.
+pub fn compute_devtools_split(
+    total: Rect,
+    dock_right: bool,
+    ratio: f32,
+    reveal_t: f32,
+) -> DevToolsLayout {
+    let frac = ratio.clamp(0.18, 0.78);
+    let header_h = 44.0;
+    let gap = 10.0;
+    let inner_gap = 8.0;
+    let t = reveal_t.clamp(0.0, 1.0);
+    if dock_right {
+        let min_dev_w = 260.0f32.min((total.width() - 200.0).max(200.0));
+        let full_dev_w =
+            (total.width() * frac).clamp(min_dev_w, (total.width() - 180.0).max(200.0));
+        let target_page_w = (total.width() - full_dev_w - gap).max(160.0);
+        let target_page_rect = Rect::from_min_size(total.min, vec2(target_page_w, total.height()));
+        let target_right_x = total.min.x + target_page_w + gap;
+        let target_dev_body_h = (total.height() - header_h - inner_gap).max(120.0);
+        let target_dev_rect = Rect::from_min_size(
+            vec2(target_right_x, total.min.y + header_h + inner_gap),
+            vec2(full_dev_w, target_dev_body_h),
+        );
+
+        let cur_span = (full_dev_w + gap) * t;
+        let cur_page_w = (total.width() - cur_span).max(160.0);
+        let page_rect = Rect::from_min_size(total.min, vec2(cur_page_w, total.height()));
+        let right_x = total.min.x + cur_page_w + gap;
+        let header_rect =
+            Rect::from_min_size(vec2(right_x, total.min.y), vec2(full_dev_w, header_h));
+        let dev_rect = Rect::from_min_size(
+            vec2(right_x, total.min.y + header_h + inner_gap),
+            vec2(full_dev_w, target_dev_body_h),
+        );
+        let splitter_rect = Rect::from_min_size(
+            vec2(total.min.x + cur_page_w, total.min.y + 12.0),
+            vec2(gap, (total.height() - 24.0).max(40.0)),
+        );
+        let clip_rect = Rect {
+            min: vec2((total.min.x + cur_page_w).max(total.min.x), total.min.y),
+            max: total.max,
+        };
+        DevToolsLayout {
+            page_rect,
+            header_rect,
+            dev_rect,
+            target_page_rect,
+            target_dev_rect,
+            splitter_rect,
+            clip_rect: clamp_rect_to(clip_rect, total),
+            reveal_t: t,
+        }
+    } else {
+        let full_dev_h = (total.height() * frac).clamp(180.0, (total.height() - 140.0).max(180.0));
+        let target_page_h = (total.height() - full_dev_h - gap).max(140.0);
+        let target_page_rect = Rect::from_min_size(total.min, vec2(total.width(), target_page_h));
+        let target_dev_top = total.min.y + target_page_h + gap;
+        let target_dev_body_h = (full_dev_h - header_h - inner_gap).max(120.0);
+        let target_dev_rect = Rect::from_min_size(
+            vec2(total.min.x, target_dev_top + header_h + inner_gap),
+            vec2(total.width(), target_dev_body_h),
+        );
+
+        let cur_span = (full_dev_h + gap) * t;
+        let cur_page_h = (total.height() - cur_span).max(140.0);
+        let page_rect = Rect::from_min_size(total.min, vec2(total.width(), cur_page_h));
+        let dev_top = total.min.y + cur_page_h + gap;
+        let header_rect =
+            Rect::from_min_size(vec2(total.min.x, dev_top), vec2(total.width(), header_h));
+        let dev_rect = Rect::from_min_size(
+            vec2(total.min.x, dev_top + header_h + inner_gap),
+            vec2(total.width(), target_dev_body_h),
+        );
+        let splitter_rect = Rect::from_min_size(
+            vec2(total.min.x + 12.0, total.min.y + cur_page_h),
+            vec2((total.width() - 24.0).max(40.0), gap),
+        );
+        let clip_rect = Rect {
+            min: vec2(total.min.x, (total.min.y + cur_page_h).max(total.min.y)),
+            max: total.max,
+        };
+        DevToolsLayout {
+            page_rect,
+            header_rect,
+            dev_rect,
+            target_page_rect,
+            target_dev_rect,
+            splitter_rect,
+            clip_rect: clamp_rect_to(clip_rect, total),
+            reveal_t: t,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FindBarAnimState {
+    shape: rust_glass::animation::Liquid,
+    t: Spring,
+    live: bool,
+}
+
+/// Renders the floating top-right Ctrl+F Find-in-Page Liquid Glass bar inside `vp_rect`
+/// with a hamburger-menu-style liquid pop-in and pop-out animation.
+pub fn render_find_bar(
+    ctx: &mut Context,
+    vp_rect: Rect,
+    state: &mut FindBarState,
+    commands: &mut Vec<AppCommand>,
+) -> Option<Rect> {
+    if vp_rect.width() < 260.0 {
+        return None;
+    }
+    let full_w = 436.0f32.min((vp_rect.width() - 28.0).max(260.0));
+    let full_h = 52.0;
+    let full_rect = Rect::from_min_size(
+        vec2(vp_rect.max.x - full_w - 14.0, vp_rect.min.y + 12.0),
+        vec2(full_w, full_h),
+    )
+    .snap(ctx.pixels_per_point);
+    // Anchor small drop at top-right so open/close flows like Aether's hamburger menus.
+    let anchor_drop = Rect::from_min_size(
+        vec2(full_rect.max.x - 36.0, full_rect.min.y + 8.0),
+        vec2(36.0, 36.0),
+    )
+    .snap(ctx.pixels_per_point);
+
+    let key = Id::new("aether-find-bar-anim");
+    let mut anim: FindBarAnimState = ctx.get(key);
+    if !anim.live && state.open {
+        anim.live = true;
+        anim.shape = rust_glass::animation::Liquid::new(anchor_drop);
+        anim.t = Spring::new(0.0);
+    }
+    if !anim.live {
+        return None;
+    }
+
+    let target = if state.open { full_rect } else { anchor_drop };
+    let flow_grow = ctx.flow(rust_glass::animation::Flow::GROW);
+    let flow_shrink = ctx.flow(rust_glass::animation::Flow::SHRINK);
+    let mut moving = anim
+        .shape
+        .step_within(target, flow_grow, flow_shrink, ctx.dt, 0.05);
+    let t_tuning = ctx.tuning(Tuning::new(if state.open { 0.28 } else { 0.22 }, 1.0));
+    moving |= anim
+        .t
+        .step(if state.open { 1.0 } else { 0.0 }, t_tuning, ctx.dt);
+
+    let t = anim.t.value.clamp(0.0, 1.0);
+    if !state.open && (!moving || t < 0.015) {
+        anim.live = false;
+        ctx.set(key, anim);
+        ctx.request_repaint();
+        return None;
+    }
+    if moving {
+        ctx.request_repaint();
+    }
+    ctx.set(key, anim);
+
+    let shape = anim.shape.rect().snap(ctx.pixels_per_point);
+    let corner = Corner::Capsule.blend(
+        Corner::Radius(20.0),
+        rust_glass::geometry::smoothstep(0.15, 0.85, t),
+        shape.size(),
+    );
+    let presence = rust_glass::geometry::smoothstep(0.0, 0.30, t);
+    let mat = ctx.theme.regular.lerp(
+        &ctx.theme.thick,
+        rust_glass::geometry::smoothstep(0.0, 1.0, t),
+    );
+
+    let layer = ctx.layer(key, Order::Popup);
+    if state.open {
+        ctx.interact(
+            key.with("block"),
+            shape,
+            Rect::EVERYTHING,
+            layer,
+            Sense::Hover,
+        );
+    }
+
+    let mut glass = Glass::new(shape, corner, mat).presence(presence);
+    let backdrop = ctx.prepare_glass(key, &mut glass, false);
+    if ctx.theme.reduce_transparency {
+        let (fill, stroke) = if backdrop.darkness > 0.5 {
+            (
+                Color::rgba(0.085, 0.095, 0.125, 0.96 * presence),
+                Color::white(0.14 * presence),
+            )
+        } else {
+            (
+                Color::rgba(0.985, 0.99, 0.998, 0.96 * presence),
+                Color::gray(0.80).alpha(presence),
+            )
+        };
+        let mut p = ctx.painter(layer, Rect::EVERYTHING);
+        p.fill(shape, corner, fill);
+        p.stroke(shape, corner, 1.0, stroke);
+    } else {
+        ctx.painter(layer, Rect::EVERYTHING).glass(&glass);
+    }
+
+    let show = rust_glass::geometry::smoothstep(0.22, 0.80, t);
+    if state.open || show > 0.01 {
+        let (ri, pi) = corner.resolve(shape.size());
+        let inside = Corner::Exact {
+            radius: (ri - Vec2::splat(1.0)).max(Vec2::ZERO),
+            power: pi,
+        };
+        let clip = shape.shrink(1.0);
+        let mask = ctx.painter(layer, Rect::EVERYTHING).add_mask(
+            clip,
+            inside,
+            false,
+            rust_glass::paint::Feather::default(),
+        );
+        let drift = (shape.center() - full_rect.center()) * 0.16;
+        let content_rect = full_rect.translate(drift).shrink(8.0);
+        let mut ui = Ui::new(ctx, layer, key.with("ui"), content_rect);
+        ui.clip = clip;
+        ui.mask = mask;
+        ui.opacity = show;
+        ui.surface = backdrop.surface();
+        ui.spacing = 6.0;
+        ui.enabled = state.open;
+        ui.container_shape(shape, corner);
+
+        ui.horizontal(|ui| {
+            ui.spacing = 6.0;
+            let count_txt = if state.query.is_empty() {
+                String::new()
+            } else if state.total > 0 {
+                format!("{}/{}", state.current.max(1), state.total)
+            } else if state.found {
+                "1+".to_owned()
+            } else {
+                "0/0".to_owned()
+            };
+            let count_w = if count_txt.is_empty() { 0.0 } else { 46.0 };
+            let reserved_w = 156.0
+                + if count_txt.is_empty() {
+                    0.0
+                } else {
+                    count_w + 6.0
+                };
+            let field_w = (ui.available_width() - reserved_w).max(96.0);
+            let prev_q = state.query.clone();
+            let r = ui.add(
+                TextEdit::new(&mut state.query)
+                    .hint("Find in page...")
+                    .width(field_w),
+            );
+            if state.open && state.focus_requested {
+                focus_and_select_all(ui.ctx, r.id, state.query.len());
+                state.focus_requested = false;
+            }
+            if state.open && state.query != prev_q {
+                commands.push(AppCommand::UpdateFindQuery(state.query.clone()));
+            }
+            if state.open
+                && (r.focused || ui.ctx.is_focused(r.id))
+                && ui.ctx.input.take_key(Key::Enter)
+            {
+                let back = ui.ctx.input.modifiers.shift;
+                commands.push(AppCommand::FindNext { backwards: back });
+            }
+            if !count_txt.is_empty() {
+                let col = if state.found || state.total > 0 {
+                    ui.surface.secondary_color()
+                } else {
+                    Color::rgb(0.92, 0.34, 0.36)
+                };
+                let l = ui.layout_text(&count_txt, &TextStyle::new(11.5).weight(Weight::Medium));
+                let slot = ui.allocate(vec2(count_w, 28.0));
+                ui.painter().text(
+                    vec2(
+                        slot.min.x + ((count_w - l.size.x) * 0.5).max(0.0),
+                        slot.min.y + ((slot.height() - l.size.y) * 0.5).max(0.0),
+                    ),
+                    &l,
+                    col,
+                );
+            }
+            if ui
+                .add(
+                    Button::new("Aa")
+                        .small()
+                        .selected(state.case_sensitive)
+                        .static_press(),
+                )
+                .clicked
+                && state.open
+            {
+                commands.push(AppCommand::ToggleFindCaseSensitive);
+            }
+            if ui
+                .add(Button::icon_only(Icon::ChevronUp).small().static_press())
+                .clicked
+                && state.open
+            {
+                commands.push(AppCommand::FindNext { backwards: true });
+            }
+            if ui
+                .add(Button::icon_only(Icon::ChevronDown).small().static_press())
+                .clicked
+                && state.open
+            {
+                commands.push(AppCommand::FindNext { backwards: false });
+            }
+            if ui
+                .add(Button::icon_only(Icon::Close).small().static_press())
+                .clicked
+                && state.open
+            {
+                commands.push(AppCommand::CloseFindBar);
+            }
+        });
+    }
+
+    state.open.then_some(shape)
+}
+
+/// Renders the docked Gecko DevTools header bar and GPU surface with sidebar-style slide animation.
+#[allow(clippy::too_many_arguments)]
+pub fn render_devtools_pane(
+    ctx: &mut Context,
+    total_rect: Rect,
+    dev: &DevToolsPaneState,
+    layout: &DevToolsLayout,
+    dev_frame: Option<&mut PendingFrame>,
+    overlays_open: bool,
+    blocked_rects: &[Rect],
+    image_cache: &mut SessionImageCache,
+    #[cfg(target_os = "windows")] dxgi: &mut DxgiFrameImporter,
+) -> (Vec<EngineCommand>, Vec<AppCommand>) {
+    let mut cmds = Vec::new();
+    let mut app_cmds = Vec::new();
+    let clip_bounds = layout.clip_rect;
+    let t = layout.reveal_t.clamp(0.0, 1.0);
+    if t <= 0.002 || clip_bounds.width() < 4.0 || clip_bounds.height() < 4.0 {
+        return (cmds, app_cmds);
+    }
+
+    // Interactive DevTools splitter handle along the gap seam between viewport and DevTools.
+    if dev.open
+        && !overlays_open
+        && layout.splitter_rect.width() > 2.0
+        && layout.splitter_rect.height() > 2.0
+    {
+        let split_id = Id::new("aether-devtools-splitter");
+        let split_layer = ctx.layer(split_id, Order::Bar);
+        let split_resp = ctx.interact(
+            split_id,
+            layout.splitter_rect,
+            layout.splitter_rect.expand(2.0),
+            split_layer,
+            Sense::Drag,
+        );
+        let dragging = split_resp.held && !split_resp.released && ctx.input.down;
+        if split_resp.hovered || dragging {
+            ctx.cursor = if dev.dock_right {
+                rust_glass::context::Cursor::ResizeHorizontal
+            } else {
+                rust_glass::context::Cursor::ResizeVertical
+            };
+            let pill_size = if dev.dock_right {
+                vec2(3.0, 48.0)
+            } else {
+                vec2(48.0, 3.0)
+            };
+            let grip = Rect::from_center_size(layout.splitter_rect.center(), pill_size);
+            let pill_col = ctx.theme.accent.alpha(if dragging { 0.88 } else { 0.48 });
+            ctx.painter(split_layer, layout.splitter_rect.expand(4.0))
+                .fill(grip, Corner::Capsule, pill_col);
+        }
+        if dragging && let Some(ptr) = ctx.input.pointer {
+            let new_ratio = if dev.dock_right {
+                ((total_rect.max.x - ptr.x) / total_rect.width().max(1.0)).clamp(0.18, 0.78)
+            } else {
+                ((total_rect.max.y - ptr.y) / total_rect.height().max(1.0)).clamp(0.18, 0.78)
+            };
+            app_cmds.push(AppCommand::ResizeDevTools {
+                split_ratio: new_ratio,
+            });
+        }
+    }
+
+    let presence = rust_glass::geometry::smoothstep(0.0, 0.25, t);
+    let content_alpha = rust_glass::geometry::smoothstep(0.05, 0.30, t);
+    let header_rect = layout.header_rect.snap(ctx.pixels_per_point);
+    let dev_rect = layout.dev_rect.snap(ctx.pixels_per_point);
+    let visible_header = clamp_rect_to(header_rect, clip_bounds);
+    let visible_dev = clamp_rect_to(dev_rect, clip_bounds);
+
+    if visible_header.width() > 2.0 && visible_header.height() > 2.0 {
+        let header_id = Id::new("aether-devtools-header");
+        let header_layer = ctx.layer(header_id, Order::Bar);
+        if dev.open {
+            ctx.interact(
+                header_id.with("block"),
+                visible_header,
+                clip_bounds,
+                header_layer,
+                Sense::Hover,
+            );
+        }
+        let header_corner = Corner::Radius(15.0);
+        let mut glass = Glass::new(header_rect, header_corner, ctx.theme.thick).presence(presence);
+        let backdrop = ctx.prepare_glass(header_id, &mut glass, false);
+        if ctx.theme.reduce_transparency {
+            let (fill, stroke) = if backdrop.darkness > 0.5 {
+                (
+                    Color::rgba(0.085, 0.095, 0.125, 0.96 * presence),
+                    Color::white(0.14 * presence),
+                )
+            } else {
+                (
+                    Color::rgba(0.985, 0.99, 0.998, 0.96 * presence),
+                    Color::gray(0.80).alpha(presence),
+                )
+            };
+            let mut p = ctx.painter(header_layer, clip_bounds);
+            p.fill(header_rect, header_corner, fill);
+            p.stroke(header_rect, header_corner, 1.0, stroke);
+        } else {
+            ctx.painter(header_layer, clip_bounds).glass(&glass);
+        }
+
+        let inner_clip = clamp_rect_to(header_rect.shrink(1.0), clip_bounds);
+        if inner_clip.width() > 8.0 && inner_clip.height() > 8.0 {
+            let mask = ctx.painter(header_layer, clip_bounds).add_mask(
+                inner_clip,
+                Corner::Radius(14.0),
+                false,
+                rust_glass::paint::Feather::default(),
+            );
+            let mut ui = Ui::new(
+                ctx,
+                header_layer,
+                header_id.with("ui"),
+                header_rect.shrink(7.0),
+            );
+            ui.clip = inner_clip;
+            ui.mask = mask;
+            ui.opacity = content_alpha;
+            ui.surface = backdrop.surface();
+            let compact = header_rect.width() < 460.0;
+            ui.spacing = if compact { 4.0 } else { 6.0 };
+            ui.enabled = dev.open;
+            ui.container_shape(header_rect, header_corner);
+
+            ui.horizontal(|ui| {
+                ui.spacing = if compact { 4.0 } else { 6.0 };
+                let dbg_label = if compact { "Debug" } else { "Debugger" };
+                for (tool_id, label) in [
+                    ("inspector", "Elements"),
+                    ("webconsole", "Console"),
+                    ("netmonitor", "Network"),
+                    ("jsdebugger", dbg_label),
+                ] {
+                    if ui
+                        .add(
+                            Button::new(label)
+                                .small()
+                                .selected(dev.tool_id == tool_id)
+                                .static_press(),
+                        )
+                        .clicked
+                        && dev.open
+                    {
+                        app_cmds.push(AppCommand::OpenDevTools {
+                            tool_id: tool_id.to_owned(),
+                            inspect_element: false,
+                        });
+                    }
+                }
+                ui.spacer();
+                let dock_lbl = match (dev.dock_right, compact) {
+                    (true, true) => "Bottom",
+                    (true, false) => "Dock Bottom",
+                    (false, true) => "Side",
+                    (false, false) => "Dock Right",
+                };
+                if ui.add(Button::new(dock_lbl).small().static_press()).clicked && dev.open {
+                    app_cmds.push(AppCommand::ToggleDevToolsDock);
+                }
+                if ui
+                    .add(Button::icon_only(Icon::Close).small().static_press())
+                    .clicked
+                    && dev.open
+                {
+                    app_cmds.push(AppCommand::CloseDevTools);
+                }
+            });
+        }
+    }
+
+    let img = dev_frame.map(|f| {
+        image_cache.sync_pending_frame(
+            ctx,
+            &dev.devtools_session_id,
+            f,
+            #[cfg(target_os = "windows")]
+            dxgi,
+        )
+    });
+    if visible_dev.width() > 2.0 && visible_dev.height() > 2.0 {
+        let layer = ctx.layer(Id::new("aether-devtools-surface"), Order::Content);
+        let corner = Corner::Radius(16.0);
+        let bg = if ctx.theme.dark {
+            Color::rgb(0.09, 0.10, 0.13).alpha(content_alpha)
+        } else {
+            Color::WHITE.alpha(content_alpha)
+        };
+        {
+            let mut p = ctx.painter(layer, visible_dev);
+            p.fill(dev_rect, corner, bg);
+            if let Some(id) = img {
+                p.image(
+                    dev_rect,
+                    corner,
+                    id,
+                    rect(0.0, 0.0, 1.0, 1.0),
+                    Color::WHITE.alpha(content_alpha),
+                );
+            }
+            p.stroke(dev_rect, corner, 1.0, Color::white(0.16 * content_alpha));
+        }
+
+        let pointer_unoccluded = ctx
+            .input
+            .pointer
+            .is_none_or(|p| !blocked_rects.iter().any(|r| r.contains(p)));
+        forward_gecko_input_common(
+            ctx,
+            layer,
+            Id::new("gecko-devtools-surface"),
+            Id::new("gecko-devtools-scroll"),
+            visible_dev,
+            Some(&dev.devtools_session_id),
+            overlays_open || !dev.open,
+            pointer_unoccluded,
+            &mut cmds,
+        );
+    }
+
+    (cmds, app_cmds)
+}
+
 pub struct ExtensionPopupOverlayProps<'a> {
     pub title: &'a str,
     pub rect: Rect,
     pub session_id: &'a str,
-    pub frame: Option<&'a mut RawFrame>,
+    pub frame: Option<&'a mut PendingFrame>,
 }
 
 /// Renders an interactive floating WebExtension popup window backed by an independent Gecko session.
@@ -536,6 +1208,7 @@ pub fn render_extension_popup_overlay(
     ctx: &mut Context,
     props: ExtensionPopupOverlayProps<'_>,
     image_cache: &mut SessionImageCache,
+    #[cfg(target_os = "windows")] dxgi: &mut DxgiFrameImporter,
 ) -> (Vec<EngineCommand>, bool, Rect) {
     let mut cmds = Vec::new();
     let mut close_requested = false;
@@ -629,9 +1302,15 @@ pub fn render_extension_popup_overlay(
         }
     }
 
-    let img_id = props
-        .frame
-        .map(|f| image_cache.sync_frame(ctx, props.session_id, f));
+    let img_id = props.frame.map(|f| {
+        image_cache.sync_pending_frame(
+            ctx,
+            props.session_id,
+            f,
+            #[cfg(target_os = "windows")]
+            dxgi,
+        )
+    });
     {
         let mut p = ctx.painter(layer, content_rect);
         let c_bg = if dark {
@@ -723,11 +1402,16 @@ fn forward_gecko_input_common(
     };
     let mods = encode_modifiers(&ctx.input.modifiers);
 
-    if resp.hovered
+    let scroll = ctx.scroll_area(scroll_id, rect_area, layer);
+    let hover_mem = surface_id.with("prev-hover-active");
+    let was_hovered_active: bool = ctx.get(hover_mem);
+    let hover_active_now =
+        resp.hovered && pointer_unoccluded && !overlays_open && ctx.input.pointer.is_some();
+    ctx.set(hover_mem, hover_active_now);
+
+    if hover_active_now
         && let Some(ptr) = ctx.input.pointer
-        && pointer_unoccluded
-        && !overlays_open
-        && ctx.input.delta.length() > 0.01
+        && (ctx.input.delta.length() > 0.01 || !was_hovered_active || scroll.length() > 0.01)
     {
         let (x, y) = to_local(ptr);
         cmds.push(EngineCommand::MouseMove {
@@ -806,19 +1490,21 @@ fn forward_gecko_input_common(
         }
     }
 
-    let scroll = ctx.scroll_area(scroll_id, rect_area, layer);
     if scroll.length() > 0.01
         && let Some(ptr) = ctx.input.pointer
         && pointer_unoccluded
         && !overlays_open
     {
         let (x, y) = to_local(ptr);
+        // Scale scroll deltas into Gecko device pixels (~100 CSS px per wheel tick) so scroll-snap feeds
+        // like YouTube Shorts and TikTok advance crisply at any monitor DPI.
+        let wheel_mult = f64::from(scale) * 1.8;
         cmds.push(EngineCommand::MouseWheel {
             session_id: sid.to_owned(),
             x,
             y,
-            delta_x: f64::from(scroll.x),
-            delta_y: f64::from(scroll.y),
+            delta_x: f64::from(scroll.x) * wheel_mult,
+            delta_y: f64::from(scroll.y) * wheel_mult,
             modifiers: mods,
         });
     }
@@ -907,7 +1593,18 @@ fn map_key_name(key: Key) -> (String, String) {
         Key::End => ("end".into(), "End".into()),
         Key::PageUp => ("pageup".into(), "PageUp".into()),
         Key::PageDown => ("pagedown".into(), "PageDown".into()),
+        Key::F1 => ("F1".into(), "F1".into()),
+        Key::F2 => ("F2".into(), "F2".into()),
+        Key::F3 => ("F3".into(), "F3".into()),
+        Key::F4 => ("F4".into(), "F4".into()),
         Key::F5 => ("f5".into(), "F5".into()),
+        Key::F6 => ("F6".into(), "F6".into()),
+        Key::F7 => ("F7".into(), "F7".into()),
+        Key::F8 => ("F8".into(), "F8".into()),
+        Key::F9 => ("F9".into(), "F9".into()),
+        Key::F10 => ("F10".into(), "F10".into()),
+        Key::F11 => ("F11".into(), "F11".into()),
+        Key::F12 => ("F12".into(), "F12".into()),
         Key::Char(c) => (c.to_string(), format!("Key{}", c.to_ascii_uppercase())),
     }
 }
@@ -927,4 +1624,39 @@ fn encode_modifiers(mods: &Modifiers) -> u32 {
         out |= 1 << 3;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devtools_split_spacing_and_slide_reveal_bounds() {
+        let total = rect(20.0, 60.0, 1200.0, 760.0);
+
+        // At t = 0.0 (hidden), page fills total and clip_rect has zero height.
+        let hidden = compute_devtools_split(total, false, 0.36, 0.0);
+        assert_eq!(hidden.page_rect, total);
+        assert!(hidden.clip_rect.height() <= 0.1);
+        assert!(hidden.header_rect.min.y > total.max.y);
+
+        // At t = 0.5 (sliding), header sits 10px below shrinking page and 8px above dev body.
+        let mid = compute_devtools_split(total, false, 0.36, 0.5);
+        assert!(mid.page_rect.height() < total.height());
+        assert!(mid.page_rect.height() > mid.target_page_rect.height());
+        assert!((mid.header_rect.min.y - mid.page_rect.max.y - 10.0).abs() < 0.01);
+        assert!((mid.dev_rect.min.y - mid.header_rect.max.y - 8.0).abs() < 0.01);
+        assert!((mid.header_rect.height() - 44.0).abs() < 0.01);
+
+        // At t = 1.0 (fully docked bottom & right), animated rects settle on target rects.
+        let full_bottom = compute_devtools_split(total, false, 0.36, 1.0);
+        assert_eq!(full_bottom.page_rect, full_bottom.target_page_rect);
+        assert_eq!(full_bottom.dev_rect, full_bottom.target_dev_rect);
+
+        let full_right = compute_devtools_split(total, true, 0.36, 1.0);
+        assert_eq!(full_right.page_rect, full_right.target_page_rect);
+        assert_eq!(full_right.dev_rect, full_right.target_dev_rect);
+        assert!((full_right.header_rect.min.x - full_right.page_rect.max.x - 10.0).abs() < 0.01);
+        assert!((full_right.dev_rect.min.y - full_right.header_rect.max.y - 8.0).abs() < 0.01);
+    }
 }

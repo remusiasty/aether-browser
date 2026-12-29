@@ -2,10 +2,13 @@
 
 /// Canonical application name displayed across About, updater, and Windows registration.
 pub const APP_NAME: &str = "Aether Browser";
-/// Main branch semantic release version read directly from `Cargo.toml`.
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Active display version (supports dev letter builds like `0.1.1a-dev`).
+pub const APP_VERSION: &str = match option_env!("AETHER_DISPLAY_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 /// Release branch tracked for update checks.
-pub const RELEASE_CHANNEL: &str = "main";
+pub const RELEASE_CHANNEL: &str = "dev";
 /// Short commit hash injected by `build.rs` when built from a git checkout.
 pub const BUILD_COMMIT: &str = match option_env!("AETHER_GIT_COMMIT") {
     Some(v) => v,
@@ -50,6 +53,28 @@ pub struct ChangelogEntry {
 /// Complete ordered release history (newest first).
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "0.1.1b-dev",
+        date: "2026-12-29",
+        title: "Dev Build: Live DevTools, Smooth Reels, Anti-Bot Fix & Profile Separation",
+        notes: &[
+            "Fixed live DevTools panel mounting, pref loading, and added draggable DevTools split resize",
+            "Switched Gecko wheel events to DOM_DELTA_LINE with APZ smooth scroll and complete modern CSS support",
+            "Fixed YouTube anti-bot triggers by exempting YouTube/BotGuard hosts from JS fetch/XHR monkey-patching",
+            "Split Profiles (separate Gecko storage, DB & Containers per profile) from Containers with unified Symbol & Liquid Glass Color popouts",
+            "Fixed workspace inline rename, resize cursor reset, blob slider defaults, non-glass glint removal, omnibox selection, New Blank Tab routing, and MRU tab close",
+        ],
+    },
+    ChangelogEntry {
+        version: "0.1.1a-dev",
+        date: "2026-12-29",
+        title: "Dev Build: Customizable Shortcuts, Container Isolation & Favicons",
+        notes: &[
+            "Fixed DevTools toolbox initialization error (devtools.toolbox.zoomValue) and added Ctrl+F toggle close",
+            "Ensured CSS animations, hover effects, wheel snap scrolling, and site favicons render across all surfaces",
+            "Added full Keyboard Shortcuts viewer/editor, balanced drag-and-drop Favorite Pins, and strict per-container isolation with icons/emojis & panel assignment",
+        ],
+    },
+    ChangelogEntry {
         version: "0.1.1-fix",
         date: "2026-12-27",
         title: "Branch Channels & Release Updater",
@@ -93,9 +118,8 @@ pub fn split_changelog(entries: &[ChangelogEntry]) -> (&[ChangelogEntry], &[Chan
     (&entries[..split_idx], &entries[split_idx..])
 }
 
-/// Parses `vX.Y.Z[-suffix]` into `(major, minor, patch, suffix_rank)` so post-release hotfixes like
-/// `0.1.0-fix` compare newer than `0.1.0` while pre-releases (`-alpha`, `-beta`, `-rc`) sort older.
-pub fn parse_version_rank(raw: &str) -> Option<(u64, u64, u64, i32)> {
+/// Splits `raw` core/patch string into `(major, minor, patch, letter_rank, suffix_rank)`.
+fn parse_version_components(raw: &str) -> Option<(u64, u64, u64, i32, i32)> {
     let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
     let without_meta = trimmed.split('+').next()?.trim();
     let (core, suffix_opt) = match without_meta.split_once('-') {
@@ -105,10 +129,26 @@ pub fn parse_version_rank(raw: &str) -> Option<(u64, u64, u64, i32)> {
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch_raw = parts.next().unwrap_or("0");
     if parts.next().is_some() {
         return None;
     }
+
+    let digit_len = patch_raw
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(patch_raw.len());
+    if digit_len == 0 {
+        return None;
+    }
+    let patch = patch_raw[..digit_len].parse::<u64>().ok()?;
+    let letter_tail = patch_raw[digit_len..].trim().to_ascii_lowercase();
+    if !letter_tail.chars().all(|c| c.is_ascii_lowercase()) {
+        return None;
+    }
+    let letter_rank = letter_tail.chars().fold(0i32, |acc, c| {
+        acc.saturating_mul(26)
+            .saturating_add(i32::from((c as u8) - b'a') + 1)
+    });
 
     let suffix_rank = match suffix_opt.as_deref() {
         None | Some("") => 0,
@@ -127,7 +167,16 @@ pub fn parse_version_rank(raw: &str) -> Option<(u64, u64, u64, i32)> {
         Some(_) => -1,
     };
 
-    Some((major, minor, patch, suffix_rank))
+    Some((major, minor, patch, letter_rank, suffix_rank))
+}
+
+/// Parses `vX.Y.Z[letter][-suffix]` into `(major, minor, patch, sub_rank)` so post-release hotfixes
+/// (`0.1.1-fix`) sort newer than `0.1.1`, and lettered dev builds (`0.1.1a-dev`, `0.1.1b-dev`) sort
+/// cleanly after `0.1.1-fix` and monotonically before `0.1.2`.
+pub fn parse_version_rank(raw: &str) -> Option<(u64, u64, u64, i32)> {
+    let (maj, min, pat, letter_rank, suffix_rank) = parse_version_components(raw)?;
+    let combined_sub = letter_rank.saturating_mul(100).saturating_add(suffix_rank);
+    Some((maj, min, pat, combined_sub))
 }
 
 /// Returns `true` when `candidate` is strictly newer than `current`.
@@ -138,10 +187,23 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     }
 }
 
-/// Computes the next patch increment (`x.x.+1`, e.g. `0.1.0 -> 0.1.1`, `0.1.0-fix -> 0.1.1`).
+/// Computes the next patch increment (`x.x.+1`, e.g. `0.1.0 -> 0.1.1`, `0.1.1a-dev -> 0.1.2`).
 pub fn next_patch_version(current: &str) -> Option<String> {
     let (maj, min, pat, _) = parse_version_rank(current)?;
     Some(format!("{maj}.{min}.{}", pat + 1))
+}
+
+/// Computes the next lettered dev build increment (e.g. `0.1.1-fix -> 0.1.1a-dev`, `0.1.1a-dev -> 0.1.1b-dev`).
+pub fn next_dev_version(current: &str) -> Option<String> {
+    let (maj, min, pat, letter_rank, _) = parse_version_components(current)?;
+    if letter_rank == 0 {
+        Some(format!("{maj}.{min}.{pat}a-dev"))
+    } else if letter_rank < 26 {
+        let next_ch = (b'a' + (letter_rank as u8)) as char;
+        Some(format!("{maj}.{min}.{pat}{next_ch}-dev"))
+    } else {
+        Some(format!("{maj}.{min}.{}a-dev", pat + 1))
+    }
 }
 
 #[cfg(test)]
@@ -149,22 +211,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_v0_1_1_fix_changelog_ordering_and_patch_increment() {
-        assert_eq!(APP_VERSION, "0.1.1-fix");
-        assert_eq!(CHANGELOG.len(), 4);
-        assert_eq!(CHANGELOG[0].version, "0.1.1-fix");
-        assert_eq!(CHANGELOG[1].version, "0.1.1");
-        assert_eq!(CHANGELOG[2].version, "0.1.0-fix");
-        assert_eq!(CHANGELOG[3].version, "0.1.0");
-        assert_eq!(CHANGELOG[3].notes, &["Initial release"]);
+    fn exposes_v0_1_1b_dev_changelog_ordering_and_increments() {
+        assert_eq!(APP_VERSION, "0.1.1b-dev");
+        assert_eq!(CHANGELOG.len(), 6);
+        assert_eq!(CHANGELOG[0].version, "0.1.1b-dev");
+        assert_eq!(CHANGELOG[1].version, "0.1.1a-dev");
+        assert_eq!(CHANGELOG[2].version, "0.1.1-fix");
+        assert_eq!(CHANGELOG[3].version, "0.1.1");
+        assert_eq!(CHANGELOG[4].version, "0.1.0-fix");
+        assert_eq!(CHANGELOG[5].version, "0.1.0");
+        assert_eq!(CHANGELOG[5].notes, &["Initial release"]);
         let (recent, older) = split_changelog(CHANGELOG);
         assert_eq!(recent.len(), 2);
-        assert_eq!(older.len(), 2);
-        assert_eq!(older[0].version, "0.1.0-fix");
-        assert_eq!(older[1].version, "0.1.0");
+        assert_eq!(recent[0].version, "0.1.1b-dev");
+        assert_eq!(older.len(), 4);
+        assert_eq!(older[0].version, "0.1.1-fix");
+        assert_eq!(older[3].version, "0.1.0");
 
         assert_eq!(next_patch_version("0.1.0").as_deref(), Some("0.1.1"));
         assert_eq!(next_patch_version("0.1.1-fix").as_deref(), Some("0.1.2"));
+        assert_eq!(next_patch_version("0.1.1a-dev").as_deref(), Some("0.1.2"));
+        assert_eq!(next_dev_version("0.1.1-fix").as_deref(), Some("0.1.1a-dev"));
+        assert_eq!(
+            next_dev_version("0.1.1a-dev").as_deref(),
+            Some("0.1.1b-dev")
+        );
+        assert_eq!(
+            next_dev_version("0.1.1b-dev").as_deref(),
+            Some("0.1.1c-dev")
+        );
+        assert_eq!(
+            next_dev_version("0.1.1z-dev").as_deref(),
+            Some("0.1.2a-dev")
+        );
+        assert!(is_newer_version("0.1.1a-dev", "0.1.1-fix"));
+        assert!(is_newer_version("0.1.1b-dev", "0.1.1a-dev"));
+        assert!(is_newer_version("0.1.2", "0.1.1b-dev"));
         assert!(is_newer_version("0.1.1-fix", "0.1.1"));
         assert!(is_newer_version("0.1.1", "0.1.0-fix"));
         assert!(is_newer_version("0.1.0-fix", "0.1.0"));

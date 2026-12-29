@@ -2,10 +2,13 @@ use crate::platform::PlatformError;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const FRAME_SHM_MAGIC: u32 = 0x4147_4B31; // "AGK1"
-pub const FRAME_SHM_VERSION: u32 = 1;
-pub const FRAME_HEADER_SIZE: usize = 64;
+pub const FRAME_SHM_VERSION: u32 = 2;
+pub const FRAME_HEADER_SIZE: usize = 128;
+#[allow(dead_code)]
+pub const FRAME_MODE_SHM: u32 = 0;
+pub const FRAME_MODE_DXGI: u32 = 1;
 
-/// Shared memory header matching the C++ Gecko HeadlessCompositorWidget layout.
+/// Shared memory header matching the C++ Gecko AetherFrameBridge v2 layout.
 #[repr(C)]
 pub struct SharedFrameHeader {
     pub magic: u32,
@@ -16,10 +19,60 @@ pub struct SharedFrameHeader {
     pub slot_width: [AtomicU32; 2],
     pub slot_height: [AtomicU32; 2],
     pub slot_stride: [AtomicU32; 2],
-    pub reserved: [u32; 4],
+    pub mode: AtomicU32,
+    pub gecko_pid: u32,
+    pub slot_dirty_rect: [AtomicU64; 2],
+    pub dxgi_generation: AtomicU32,
+    pub reserved0: u32,
+    pub dxgi_tex_handles: [AtomicU64; 2],
+    pub dxgi_fence_handle: AtomicU64,
+    pub dxgi_fence_value: AtomicU64,
+    pub reserved1: [u64; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<SharedFrameHeader>() == FRAME_HEADER_SIZE);
+
+/// Dirty sub-rectangle inside a software-rendered BGRA8 frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Metadata for zero-copy DXGI GPU texture sharing across processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DxgiFrameMetadata {
+    pub seq: u64,
+    pub active_slot: usize,
+    pub width: u32,
+    pub height: u32,
+    pub gecko_pid: u32,
+    pub generation: u32,
+    pub tex_handles: [u64; 2],
+    pub fence_handle: u64,
+    pub fence_value: u64,
+}
+
+/// Frame update produced by `SharedFrameReader::read_update_into`.
+#[derive(Debug, Clone)]
+pub enum FrameUpdate {
+    ShmFull {
+        seq: u64,
+        width: u32,
+        height: u32,
+        bgra_pixels: Vec<u8>,
+    },
+    ShmDirty {
+        seq: u64,
+        width: u32,
+        height: u32,
+        dirty: DirtyRect,
+        bgra_subrect: Vec<u8>,
+    },
+    Dxgi(DxgiFrameMetadata),
+}
 
 /// Snapshot of a single BGRA8 frame read safely from shared memory.
 pub struct FrameSnapshot {
@@ -33,7 +86,30 @@ pub struct FrameSnapshot {
 /// Cross-platform shared memory reader for Gecko offscreen frames.
 pub struct SharedFrameReader {
     mapping: PlatformShmMapping,
+    event_name: Option<String>,
     last_seq: u64,
+    last_size: (u32, u32),
+    cpu_mirror: Vec<u8>,
+}
+
+fn derive_event_name(shm_name: &str) -> Option<String> {
+    shm_name
+        .strip_prefix("Local\\aether-gecko-frame-")
+        .map(|rest| format!("Local\\aether-gecko-event-{rest}"))
+}
+
+fn unpack_dirty_rect(packed: u64, max_w: u32, max_h: u32) -> Option<DirtyRect> {
+    if packed == 0 {
+        return None;
+    }
+    let x = (packed & 0xFFFF) as u32;
+    let y = ((packed >> 16) & 0xFFFF) as u32;
+    let w = ((packed >> 32) & 0xFFFF) as u32;
+    let h = ((packed >> 48) & 0xFFFF) as u32;
+    if w == 0 || h == 0 || x.saturating_add(w) > max_w || y.saturating_add(h) > max_h {
+        return None;
+    }
+    Some(DirtyRect { x, y, w, h })
 }
 
 impl SharedFrameReader {
@@ -50,8 +126,15 @@ impl SharedFrameReader {
         }
         Ok(Self {
             mapping,
+            event_name: derive_event_name(name),
             last_seq: 0,
+            last_size: (0, 0),
+            cpu_mirror: Vec::new(),
         })
+    }
+
+    pub fn event_name(&self) -> Option<&str> {
+        self.event_name.as_deref()
     }
 
     #[allow(dead_code)]
@@ -59,8 +142,8 @@ impl SharedFrameReader {
         self.mapping.header().seq.load(Ordering::Acquire)
     }
 
-    /// Read the latest frame if `seq` advanced since the previous read.
-    pub fn read_if_updated(&mut self) -> Option<FrameSnapshot> {
+    /// Reads either DXGI metadata, a dirty SHM sub-rectangle, or a full SHM frame into `scratch`.
+    pub fn read_update_into(&mut self, scratch: &mut Vec<u8>) -> Option<FrameUpdate> {
         let header = self.mapping.header();
         let seq_before = header.seq.load(Ordering::Acquire);
         if seq_before == 0 || seq_before == self.last_seq {
@@ -68,34 +151,94 @@ impl SharedFrameReader {
         }
 
         let slot = (header.active_slot.load(Ordering::Acquire) & 1) as usize;
+        let mode = header.mode.load(Ordering::Acquire);
         let width = header.slot_width[slot].load(Ordering::Acquire);
         let height = header.slot_height[slot].load(Ordering::Acquire);
-        let stride = header.slot_stride[slot].load(Ordering::Acquire);
-
-        if width == 0 || height == 0 || stride < width * 4 {
+        if width == 0 || height == 0 {
             return None;
         }
 
+        if mode == FRAME_MODE_DXGI {
+            let gecko_pid = header.gecko_pid;
+            let generation = header.dxgi_generation.load(Ordering::Acquire);
+            let tex_handles = [
+                header.dxgi_tex_handles[0].load(Ordering::Acquire),
+                header.dxgi_tex_handles[1].load(Ordering::Acquire),
+            ];
+            let fence_handle = header.dxgi_fence_handle.load(Ordering::Acquire);
+            let fence_value = header.dxgi_fence_value.load(Ordering::Acquire);
+            let seq_after = header.seq.load(Ordering::Acquire);
+            if seq_after != seq_before && (seq_after - seq_before) > 1 {
+                return None;
+            }
+            self.last_seq = seq_before;
+            self.last_size = (width, height);
+            return Some(FrameUpdate::Dxgi(DxgiFrameMetadata {
+                seq: seq_before,
+                active_slot: slot,
+                width,
+                height,
+                gecko_pid,
+                generation,
+                tex_handles,
+                fence_handle,
+                fence_value,
+            }));
+        }
+
+        let stride = header.slot_stride[slot].load(Ordering::Acquire);
+        if stride < width * 4 {
+            return None;
+        }
         let needed = (stride as usize).checked_mul(height as usize)?;
         if needed > header.slot_capacity_bytes as usize {
             return None;
         }
-
+        let packed_dirty = header.slot_dirty_rect[slot].load(Ordering::Acquire);
         let src = self.mapping.slot_slice(slot, needed)?;
-        let expected_tight = (width as usize)
-            .checked_mul(4)?
-            .checked_mul(height as usize)?;
-        let mut out = Vec::with_capacity(expected_tight);
 
-        if stride == width * 4 {
-            out.extend_from_slice(src);
+        let contiguous_seq = self.last_seq != 0
+            && seq_before == self.last_seq + 1
+            && self.last_size == (width, height);
+        let dirty_opt = if contiguous_seq {
+            unpack_dirty_rect(packed_dirty, width, height)
+                .filter(|d| (d.w as u64) * (d.h as u64) * 4 < (width as u64) * (height as u64) * 3)
         } else {
-            let row_bytes = (width as usize) * 4;
-            for y in 0..height as usize {
-                let start = y * (stride as usize);
-                out.extend_from_slice(&src[start..start + row_bytes]);
+            None
+        };
+
+        scratch.clear();
+        let is_dirty = if let Some(d) = dirty_opt {
+            let sub_bytes = (d.w as usize).checked_mul(4)?.checked_mul(d.h as usize)?;
+            scratch.reserve(sub_bytes);
+            if d.x == 0 && d.w == width && stride == width * 4 {
+                let start = (d.y as usize) * (stride as usize);
+                scratch.extend_from_slice(&src[start..start + sub_bytes]);
+            } else {
+                let row_bytes = (d.w as usize) * 4;
+                let x_off = (d.x as usize) * 4;
+                for y in d.y..(d.y + d.h) {
+                    let row_start = (y as usize) * (stride as usize) + x_off;
+                    scratch.extend_from_slice(&src[row_start..row_start + row_bytes]);
+                }
             }
-        }
+            Some(d)
+        } else {
+            let expected_tight = (width as usize)
+                .checked_mul(4)?
+                .checked_mul(height as usize)?;
+            scratch.reserve(expected_tight);
+            if stride == width * 4 {
+                scratch.extend_from_slice(&src[..expected_tight]);
+            } else {
+                let row_bytes = (width as usize) * 4;
+                for y in 0..height as usize {
+                    let start = y * (stride as usize);
+                    scratch.extend_from_slice(&src[start..start + row_bytes]);
+                }
+            }
+            None
+        };
 
         // Verify the writer didn't wrap while we copied the slot.
         let seq_after = header.seq.load(Ordering::Acquire);
@@ -104,12 +247,133 @@ impl SharedFrameReader {
         }
 
         self.last_seq = seq_before;
-        Some(FrameSnapshot {
-            seq: seq_before,
-            width,
-            height,
-            bgra_pixels: out,
-        })
+        self.last_size = (width, height);
+        if let Some(dirty) = is_dirty {
+            Some(FrameUpdate::ShmDirty {
+                seq: seq_before,
+                width,
+                height,
+                dirty,
+                bgra_subrect: std::mem::take(scratch),
+            })
+        } else {
+            Some(FrameUpdate::ShmFull {
+                seq: seq_before,
+                width,
+                height,
+                bgra_pixels: std::mem::take(scratch),
+            })
+        }
+    }
+
+    /// Read the latest full BGRA8 frame if `seq` advanced since the previous read.
+    pub fn read_if_updated(&mut self) -> Option<FrameSnapshot> {
+        let mut scratch = Vec::new();
+        match self.read_update_into(&mut scratch)? {
+            FrameUpdate::ShmFull {
+                seq,
+                width,
+                height,
+                bgra_pixels,
+            } => {
+                self.cpu_mirror = bgra_pixels.clone();
+                Some(FrameSnapshot {
+                    seq,
+                    width,
+                    height,
+                    bgra_pixels,
+                })
+            }
+            FrameUpdate::ShmDirty {
+                seq,
+                width,
+                height,
+                dirty,
+                bgra_subrect,
+            } => {
+                let tight = (width as usize) * (height as usize) * 4;
+                if self.cpu_mirror.len() != tight {
+                    return None;
+                }
+                let full_stride = (width as usize) * 4;
+                let row_bytes = (dirty.w as usize) * 4;
+                let x_off = (dirty.x as usize) * 4;
+                for row in 0..dirty.h as usize {
+                    let dst_off = ((dirty.y as usize) + row) * full_stride + x_off;
+                    let src_off = row * row_bytes;
+                    self.cpu_mirror[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&bgra_subrect[src_off..src_off + row_bytes]);
+                }
+                Some(FrameSnapshot {
+                    seq,
+                    width,
+                    height,
+                    bgra_pixels: self.cpu_mirror.clone(),
+                })
+            }
+            FrameUpdate::Dxgi(_) => None,
+        }
+    }
+}
+
+/// Cross-platform waitable handle for Gecko's frame notification event.
+pub struct FrameEventWaiter {
+    #[cfg(target_os = "windows")]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for FrameEventWaiter {}
+
+impl FrameEventWaiter {
+    #[cfg(target_os = "windows")]
+    pub fn open(name: &str) -> Option<Self> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+
+        let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is null-terminated; returned handle is checked below.
+        let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self { handle })
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn open(_name: &str) -> Option<Self> {
+        None
+    }
+
+    /// Waits up to `timeout_ms` for Gecko to signal a newly published frame.
+    #[cfg(target_os = "windows")]
+    pub fn wait(&self, timeout_ms: u32) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        // SAFETY: `self.handle` is a valid synchronization event handle.
+        unsafe { WaitForSingleObject(self.handle, timeout_ms) == WAIT_OBJECT_0 }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn wait(&self, timeout_ms: u32) -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for FrameEventWaiter {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.handle.is_null() {
+            // SAFETY: Valid handle opened by `OpenEventW`.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
     }
 }
 
@@ -330,6 +594,131 @@ mod tests {
         assert_eq!(snap2.bgra_pixels, tight);
 
         // SAFETY: Test cleanup of local mapping handle and view.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value });
+            CloseHandle(handle);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn shared_frame_reader_reads_dirty_subrect_and_dxgi_metadata() -> Result<(), PlatformError> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            PAGE_READWRITE, UnmapViewOfFile,
+        };
+
+        let slot_capacity = 256usize;
+        let total_bytes = FRAME_HEADER_SIZE + slot_capacity * 2;
+        let name = format!("Local\\aether-gecko-shm-dirty-test-{}", std::process::id());
+        let wide: Vec<u16> = OsStr::new(&name).encode_wide().chain(Some(0)).collect();
+
+        // SAFETY: Local test mapping.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                total_bytes as u32,
+                wide.as_ptr(),
+            )
+        };
+        assert!(!handle.is_null());
+        // SAFETY: Valid handle.
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, total_bytes) };
+        assert!(!view.Value.is_null());
+
+        let base = view.Value.cast::<u8>();
+        // SAFETY: Header fits in mapping.
+        let header = unsafe { &mut *base.cast::<SharedFrameHeader>() };
+        header.magic = FRAME_SHM_MAGIC;
+        header.version = FRAME_SHM_VERSION;
+        header.slot_capacity_bytes = slot_capacity as u32;
+        header.gecko_pid = 4242;
+
+        // Frame 1: 4x4 full frame in slot 0.
+        header.slot_width[0].store(4, Ordering::Release);
+        header.slot_height[0].store(4, Ordering::Release);
+        header.slot_stride[0].store(16, Ordering::Release);
+        header.active_slot.store(0, Ordering::Release);
+        header.seq.store(1, Ordering::Release);
+
+        let mut reader = SharedFrameReader::open(&name, total_bytes)?;
+        let mut scratch = Vec::new();
+        assert!(matches!(
+            reader.read_update_into(&mut scratch),
+            Some(FrameUpdate::ShmFull {
+                seq: 1,
+                width: 4,
+                height: 4,
+                ..
+            })
+        ));
+
+        // Frame 2: dirty 2x1 subrect at (1, 2) in slot 1.
+        let slot1 = FRAME_HEADER_SIZE + slot_capacity;
+        let dirty_bytes: [u8; 8] = [11, 22, 33, 255, 44, 55, 66, 255];
+        // SAFETY: (x=1, y=2) inside 4x4x4 = 64 bytes <= 256.
+        unsafe {
+            std::ptr::copy_nonoverlapping(dirty_bytes.as_ptr(), base.add(slot1 + 2 * 16 + 4), 8);
+        }
+        let packed_dirty = 1u64 | (2u64 << 16) | (2u64 << 32) | (1u64 << 48);
+        header.slot_width[1].store(4, Ordering::Release);
+        header.slot_height[1].store(4, Ordering::Release);
+        header.slot_stride[1].store(16, Ordering::Release);
+        header.slot_dirty_rect[1].store(packed_dirty, Ordering::Release);
+        header.active_slot.store(1, Ordering::Release);
+        header.seq.store(2, Ordering::Release);
+
+        match reader.read_update_into(&mut scratch) {
+            Some(FrameUpdate::ShmDirty {
+                seq: 2,
+                dirty,
+                bgra_subrect,
+                ..
+            }) => {
+                assert_eq!(
+                    dirty,
+                    DirtyRect {
+                        x: 1,
+                        y: 2,
+                        w: 2,
+                        h: 1
+                    }
+                );
+                assert_eq!(bgra_subrect, dirty_bytes);
+            }
+            other => panic!("expected ShmDirty, got {other:?}"),
+        }
+
+        // Frame 3: DXGI mode metadata update.
+        header.dxgi_tex_handles[0].store(0x1111, Ordering::Release);
+        header.dxgi_tex_handles[1].store(0x2222, Ordering::Release);
+        header.dxgi_fence_handle.store(0x3333, Ordering::Release);
+        header.dxgi_fence_value.store(77, Ordering::Release);
+        header.dxgi_generation.store(5, Ordering::Release);
+        header.mode.store(FRAME_MODE_DXGI, Ordering::Release);
+        header.active_slot.store(0, Ordering::Release);
+        header.seq.store(3, Ordering::Release);
+
+        match reader.read_update_into(&mut scratch) {
+            Some(FrameUpdate::Dxgi(meta)) => {
+                assert_eq!(meta.seq, 3);
+                assert_eq!(meta.gecko_pid, 4242);
+                assert_eq!(meta.generation, 5);
+                assert_eq!(meta.tex_handles, [0x1111, 0x2222]);
+                assert_eq!(meta.fence_handle, 0x3333);
+                assert_eq!(meta.fence_value, 77);
+            }
+            other => panic!("expected Dxgi, got {other:?}"),
+        }
+
+        // SAFETY: Test cleanup.
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value });
             CloseHandle(handle);

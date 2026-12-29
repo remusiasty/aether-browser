@@ -1,13 +1,15 @@
 use crate::config::{
-    AppearanceMode, BackdropKind, CookiePolicy, CustomSearchAlias, DownloadBehavior, FlagOverride,
-    GlassPreset, GpuQualityMode, InternalPage, SidebarConfig, SidebarSection, StartupBehavior,
-    UpdateChannel, feature_flag_catalog, search_engine_presets,
+    AppearanceMode, BackdropKind, CONTAINER_COLOR_PRESETS, CONTAINER_EMOJI_PRESETS,
+    CONTAINER_ICON_PRESETS, CookiePolicy, CustomSearchAlias, DownloadBehavior, FlagOverride,
+    GlassPreset, GpuQualityMode, InternalPage, ShortcutAction, SidebarConfig, SidebarSection,
+    StartupBehavior, UpdateChannel, feature_flag_catalog, search_engine_presets,
 };
 use crate::core::{AppCommand, AppState, SettingsAnchor};
 use crate::platform::{pick_directory, pick_image_file, pick_open_file};
 use crate::storage::models::PermissionDecision;
 use crate::ui::appearance::{
-    color_to_hex, extract_dominant_accent_from_image, parse_hex_color, resolved_mode,
+    color_to_hex, container_vector_icon, extract_dominant_accent_from_image, parse_hex_color,
+    resolved_mode,
 };
 use crate::ui::logos::aether_brand_logo;
 use rust_glass::input::Key;
@@ -35,6 +37,7 @@ pub struct SettingsInputs<'a> {
     pub alias_prefix_input: &'a mut String,
     pub alias_name_input: &'a mut String,
     pub alias_url_input: &'a mut String,
+    pub recording_shortcut: &'a mut Option<ShortcutAction>,
 }
 
 #[derive(Default)]
@@ -48,9 +51,10 @@ const CAT_SIDEBAR: usize = 2;
 const CAT_CONTAINERS: usize = 3;
 const CAT_PRIVACY: usize = 4;
 const CAT_SEARCH_DOWNLOADS: usize = 5;
-const CAT_EXTENSIONS: usize = 6;
-const CAT_FLAGS: usize = 7;
-const CAT_ABOUT: usize = 8;
+const CAT_SHORTCUTS: usize = 6;
+const CAT_EXTENSIONS: usize = 7;
+const CAT_FLAGS: usize = 8;
+const CAT_ABOUT: usize = 9;
 
 const CATEGORY_ITEMS: &[(Icon, &str)] = &[
     (Icon::Layers, "All Settings"),
@@ -59,6 +63,7 @@ const CATEGORY_ITEMS: &[(Icon, &str)] = &[
     (Icon::User, "Profiles & Containers"),
     (Icon::Shield, "Adblock & Clear Data"),
     (Icon::Download, "Search, Omnisearch & Reset"),
+    (Icon::Keyboard, "Keyboard Shortcuts"),
     (Icon::Grid, "Mozilla Extensions"),
     (Icon::Sliders, "Flags & about:config"),
     (Icon::Info, "About & Updates"),
@@ -95,6 +100,12 @@ fn category_meta(idx: usize) -> (&'static str, &'static str, Icon, Color) {
             "Search engine presets, Omnisearch shortcuts, downloads folder & first-launch reset",
             Icon::Download,
             Color::rgb(0.18, 0.68, 0.48),
+        ),
+        CAT_SHORTCUTS => (
+            "Keyboard Shortcuts & Keybindings",
+            "Inspect, customize and save global browser shortcuts across tabs, zoom, find & DevTools",
+            Icon::Keyboard,
+            Color::rgb(0.36, 0.56, 0.96),
         ),
         CAT_EXTENSIONS => (
             "Mozilla Gecko WebExtensions",
@@ -406,7 +417,7 @@ pub fn render_internal_settings_page(
                 .content_width(scroll_rect.width().min(860.0))
                 .fade(6.0, 12.0)
                 .show(ui, |ui| {
-                    ui.spacing = 14.0;
+                    ui.spacing = 12.0;
                     let scroll_origin_y = ui.cursor.y;
                     let q = inputs.filter_query.trim().to_ascii_lowercase();
                     let searching = !q.is_empty();
@@ -463,7 +474,7 @@ pub fn render_internal_settings_page(
 
                     if (active_cat == CAT_PRIVACY || active_cat == CAT_ALL)
                         && (!searching
-                            || "adblock privacy security telemetry cookie https track private history cache password index clear filter permissions camera mic location"
+                            || "adblock spoof anti-adblock bypass privacy security telemetry cookie https track private history cache password index clear filter permissions camera mic location"
                                 .contains(&q)
                             || q.contains("ad")
                             || q.contains("privacy")
@@ -487,8 +498,11 @@ pub fn render_internal_settings_page(
 
                     if (active_cat == CAT_SEARCH_DOWNLOADS || active_cat == CAT_ALL)
                         && (!searching
-                            || "search engine homepage startup session restore downloads folder alias autocomplete reset launch bing"
+                            || "search engine homepage startup session restore downloads folder alias autocomplete reset launch bing developer devtools inspect mode hardware acceleration"
                                 .contains(&q)
+                            || q.contains("dev")
+                            || q.contains("inspect")
+                            || q.contains("hardware")
                             || q.contains("search")
                             || q.contains("alias")
                             || q.contains("home")
@@ -503,6 +517,31 @@ pub fn render_internal_settings_page(
                             inputs.alias_prefix_input,
                             inputs.alias_name_input,
                             inputs.alias_url_input,
+                            &mut output,
+                        );
+                    }
+
+                    if (active_cat == CAT_SHORTCUTS || active_cat == CAT_ALL)
+                        && (!searching
+                            || "shortcut keybind hotkey ctrl alt shift f11 f12 zoom fullscreen find tab home reload"
+                                .contains(&q)
+                            || ShortcutAction::ALL.iter().any(|a| {
+                                a.title().to_ascii_lowercase().contains(&q)
+                                    || a.category().to_ascii_lowercase().contains(&q)
+                                    || props
+                                        .state
+                                        .config
+                                        .shortcut(*a)
+                                        .label()
+                                        .to_ascii_lowercase()
+                                        .contains(&q)
+                            }))
+                    {
+                        render_shortcuts_section(
+                            ui,
+                            &props,
+                            inputs.recording_shortcut,
+                            &q,
                             &mut output,
                         );
                     }
@@ -535,7 +574,7 @@ pub fn render_internal_settings_page(
 
                     if (active_cat == CAT_ABOUT || active_cat == CAT_ALL)
                         && (!searching
-                            || "about version 0.1.1-fix 0.1.1 0.1.0 remusiasty github masterkpg rust-glass update release branch channel dev beta stable main changelog"
+                            || "about version 0.1.1b-dev 0.1.1a-dev 0.1.1-fix 0.1.1 0.1.0 remusiasty github masterkpg rust-glass update release branch channel dev beta stable main changelog"
                                 .contains(&q)
                             || q.contains("about")
                             || q.contains("ver")
@@ -582,42 +621,89 @@ fn render_appearance_section(
             ));
         });
 
-        ui.grid(4, 8.0, |ui, col| {
-            let (lbl, mode) = match col {
-                0 => ("System", AppearanceMode::DefaultExp),
-                1 => ("Dark", AppearanceMode::DarkExp),
-                2 => ("Light", AppearanceMode::LightExp),
-                _ => ("Liquid Glass", AppearanceMode::Glass),
+        let is_glass = state.config.appearance_mode == AppearanceMode::Glass;
+        let is_dark_or_auto = !matches!(
+            state.config.appearance_mode,
+            AppearanceMode::Light | AppearanceMode::LightExp
+        );
+        let mut mode_idx = match state.config.appearance_mode {
+            AppearanceMode::Default | AppearanceMode::DefaultExp => 0,
+            AppearanceMode::Dark | AppearanceMode::DarkExp => 1,
+            AppearanceMode::Light | AppearanceMode::LightExp => 2,
+            AppearanceMode::Glass => 3,
+        };
+        let mode_icons = [Icon::Window, Icon::Moon, Icon::Sun, Icon::Drop];
+        if ui
+            .add(
+                Segmented::new(&mut mode_idx, &["System", "Dark", "Light", "Liquid Glass"])
+                    .id(Id::new("aether-appearance-mode-seg"))
+                    .icons(&mode_icons)
+                    .width(ui.available_width().min(540.0)),
+            )
+            .changed()
+        {
+            let use_wall = state.config.appearance_mode.uses_blurred_wallpaper();
+            let next_mode = match mode_idx {
+                0 => {
+                    if use_wall || is_glass {
+                        AppearanceMode::DefaultExp
+                    } else {
+                        AppearanceMode::Default
+                    }
+                }
+                1 => {
+                    if use_wall || is_glass {
+                        AppearanceMode::DarkExp
+                    } else {
+                        AppearanceMode::Dark
+                    }
+                }
+                2 => {
+                    if use_wall || is_glass {
+                        AppearanceMode::LightExp
+                    } else {
+                        AppearanceMode::Light
+                    }
+                }
+                _ => AppearanceMode::Glass,
             };
-            let mut btn = Button::new(lbl).width(ui.available_width()).static_press();
-            if state.config.appearance_mode == mode {
-                btn = btn.prominent();
-            }
-            if ui.add(btn).clicked {
-                output.commands.push(AppCommand::SetAppearanceMode(mode));
-            }
-        });
+            output
+                .commands
+                .push(AppCommand::SetAppearanceMode(next_mode));
+        }
 
-        ui.space(2.0);
         ui.horizontal(|ui| {
             ui.spacing = 8.0;
-            ui.strong("Classic Solid");
-            ui.caption("Opaque panels without wallpaper blur");
+            ui.strong("Surface Backdrop");
+            ui.caption("Choose frosted wallpaper or solid matte on non-Glass themes");
             ui.spacer();
-            for (lbl, solid_mode) in [
-                ("Dark Solid", AppearanceMode::Dark),
-                ("Light Solid", AppearanceMode::Light),
-            ] {
-                let mut btn = Button::new(lbl).small().static_press();
-                if state.config.appearance_mode == solid_mode {
-                    btn = btn.prominent();
+            let mut surf_idx =
+                if !is_glass && !state.config.appearance_mode.uses_blurred_wallpaper() {
+                    1
+                } else {
+                    0
+                };
+            ui.add_enabled(!is_glass, |ui| {
+                if ui
+                    .add(
+                        Segmented::new(&mut surf_idx, &["Blurred Wallpaper", "Solid Matte"])
+                            .id(Id::new("aether-surface-backdrop-seg"))
+                            .width(280.0),
+                    )
+                    .changed()
+                {
+                    let next = match (mode_idx, surf_idx) {
+                        (0, 1) => AppearanceMode::Default,
+                        (0, _) => AppearanceMode::DefaultExp,
+                        (1, 1) => AppearanceMode::Dark,
+                        (1, _) => AppearanceMode::DarkExp,
+                        (2, 1) => AppearanceMode::Light,
+                        _ if !is_dark_or_auto => AppearanceMode::LightExp,
+                        _ => AppearanceMode::DarkExp,
+                    };
+                    output.commands.push(AppCommand::SetAppearanceMode(next));
                 }
-                if ui.add(btn).clicked {
-                    output
-                        .commands
-                        .push(AppCommand::SetAppearanceMode(solid_mode));
-                }
-            }
+            });
         });
 
         let mut g = glass.clone();
@@ -740,95 +826,110 @@ fn render_appearance_section(
         ui.separator();
         let adv_mem = Id::new("aether-glass-advanced-open");
         let mut adv_open: bool = ui.ctx.get(adv_mem);
+        let glass_enabled = state.config.appearance_mode == AppearanceMode::Glass;
         ui.horizontal(|ui| {
+            ui.spacing = 8.0;
             ui.strong("Liquid Glass Style Presets");
+            if !glass_enabled {
+                ui.caption("(Select Liquid Glass theme to enable)");
+            }
             ui.spacer();
-            if ui
-                .add(
-                    Button::new(if adv_open {
-                        "Hide Advanced"
-                    } else {
-                        "Advanced"
-                    })
-                    .icon(Icon::Sliders)
-                    .small()
-                    .selected(adv_open)
-                    .static_press(),
-                )
-                .clicked
-            {
-                adv_open = !adv_open;
-                ui.ctx.set(adv_mem, adv_open);
-            }
-            if ui
-                .add(
-                    Button::new("Reset Defaults")
-                        .icon(Icon::RotateCcw)
-                        .small()
-                        .static_press(),
-                )
-                .clicked
-            {
-                GlassPreset::AppleLiquid.apply_to(&mut g);
-                g.reduced_transparency = false;
-                g.animations_enabled = true;
-                glass_changed = true;
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.spacing = 6.0;
-            for preset in GlassPreset::ALL {
-                let active = preset.matches(&g);
+            ui.add_enabled(glass_enabled, |ui| {
                 if ui
                     .add(
-                        Button::new(preset.label())
+                        Button::new(if adv_open {
+                            "Hide Advanced"
+                        } else {
+                            "Advanced"
+                        })
+                        .icon(Icon::Sliders)
+                        .small()
+                        .selected(adv_open)
+                        .static_press(),
+                    )
+                    .clicked
+                {
+                    adv_open = !adv_open;
+                    ui.ctx.set(adv_mem, adv_open);
+                }
+                if ui
+                    .add(
+                        Button::new("Reset Defaults")
+                            .icon(Icon::RotateCcw)
                             .small()
-                            .selected(active)
                             .static_press(),
                     )
                     .clicked
                 {
-                    preset.apply_to(&mut g);
+                    GlassPreset::AppleLiquid.apply_to(&mut g);
+                    g.reduced_transparency = false;
+                    g.animations_enabled = true;
                     glass_changed = true;
                 }
+            });
+        });
+
+        let mut preset_idx = GlassPreset::ALL
+            .iter()
+            .position(|preset| preset.matches(&g))
+            .unwrap_or(1);
+        let preset_labels: [&str; 5] = [
+            GlassPreset::ALL[0].label(),
+            GlassPreset::ALL[1].label(),
+            GlassPreset::ALL[2].label(),
+            GlassPreset::ALL[3].label(),
+            GlassPreset::ALL[4].label(),
+        ];
+        ui.add_enabled(glass_enabled, |ui| {
+            if ui
+                .add(
+                    Segmented::new(&mut preset_idx, &preset_labels)
+                        .id(Id::new("aether-glass-preset-seg"))
+                        .width(ui.available_width().min(540.0)),
+                )
+                .changed()
+            {
+                GlassPreset::ALL[preset_idx].apply_to(&mut g);
+                glass_changed = true;
             }
         });
 
         if adv_open {
             ui.space(4.0);
-            glass_changed |= droplet_slider(
-                ui,
-                "Frosted Glass (% Frosted vs Crystal Liquid Edges)",
-                &format!("{}%", (g.blur_strength * 100.0).round() as i32),
-                &mut g.blur_strength,
-                0.0..=1.0,
-            );
-            let mut opacity_val = g.opacity_percent();
-            if droplet_slider(
-                ui,
-                "Glass Opacity (%)",
-                &format!("{}%", (opacity_val * 100.0).round() as i32),
-                &mut opacity_val,
-                0.0..=1.0,
-            ) {
-                g.set_opacity_percent(opacity_val);
-                glass_changed = true;
-            }
-            glass_changed |= droplet_slider(
-                ui,
-                "Glass Tint (%)",
-                &format!("{}%", (g.intensity * 100.0).round() as i32),
-                &mut g.intensity,
-                0.0..=1.0,
-            );
-            glass_changed |= droplet_slider(
-                ui,
-                "Edge Refraction & Specular Rim (%)",
-                &format!("{}%", (g.reflection_intensity * 100.0).round() as i32),
-                &mut g.reflection_intensity,
-                0.0..=1.0,
-            );
+            ui.add_enabled(glass_enabled, |ui| {
+                glass_changed |= droplet_slider(
+                    ui,
+                    "Frosted Glass (% Frosted vs Crystal Liquid Edges)",
+                    &format!("{}%", (g.blur_strength * 100.0).round() as i32),
+                    &mut g.blur_strength,
+                    0.0..=1.0,
+                );
+                let mut opacity_val = g.opacity_percent();
+                if droplet_slider(
+                    ui,
+                    "Glass Opacity (%)",
+                    &format!("{}%", (opacity_val * 100.0).round() as i32),
+                    &mut opacity_val,
+                    0.0..=1.0,
+                ) {
+                    g.set_opacity_percent(opacity_val);
+                    glass_changed = true;
+                }
+                glass_changed |= droplet_slider(
+                    ui,
+                    "Glass Tint (%)",
+                    &format!("{}%", (g.intensity * 100.0).round() as i32),
+                    &mut g.intensity,
+                    0.0..=1.0,
+                );
+                glass_changed |= droplet_slider(
+                    ui,
+                    "Edge Refraction & Specular Rim (%)",
+                    &format!("{}%", (g.reflection_intensity * 100.0).round() as i32),
+                    &mut g.reflection_intensity,
+                    0.0..=1.0,
+                );
+            });
         }
 
         SettingsRow::new("Low-End / Battery Saver Mode (Disable heavy GPU glass shaders)")
@@ -878,7 +979,7 @@ fn render_sidebar_section(
 ) {
     let state = props.state;
     glass_card(ui, props.glass_active, |ui| {
-        ui.spacing = 8.0;
+        ui.spacing = 10.0;
         ui.strong("Sidebar Layout, Top Bar & Tab Sleep");
         ui.caption("Locking the Sidebar open compacts websites cleanly beside it. Compact Hover floats over full-width sites and resets to Tabs each time you close it.");
 
@@ -1020,27 +1121,69 @@ fn render_containers_profiles_section(
     output: &mut SettingsPageOutput,
 ) {
     let state = props.state;
+    let active_prof_name = state
+        .config
+        .profiles
+        .iter()
+        .find(|p| p.id == state.profile.name)
+        .map(|p| p.name.as_str())
+        .unwrap_or(&state.profile.name);
+
     glass_card(ui, props.glass_active, |ui| {
         ui.spacing = 10.0;
-        ui.strong("Browser Profiles & Gecko Containers (userContextId)");
-        ui.caption("Each Container isolates cookies, storage, IndexedDB, and passwords. Assign URLs to switch automatically.");
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            ui.strong("Browser Profiles (Separate Storage & Sessions)");
+            ui.spacer();
+            ui.caption(&format!("Active: {active_prof_name}"));
+        });
+        ui.caption(
+            "Each Profile has completely independent storage: its own Gecko profile folder (cookies, logins, cache, extensions), browsing history, bookmarks, workspaces, and its own set of Containers.",
+        );
+        ui.caption(&format!(
+            "Active storage folder: {}",
+            state.profile.gecko_profile_dir.display()
+        ));
 
-        // Profiles list + quick switch/create.
+        // Profiles list + quick switch/create/delete.
         ui.horizontal(|ui| {
             ui.spacing = 6.0;
             for prof in &state.config.profiles {
                 let active = state.profile.name == prof.id;
+                let lbl = if active {
+                    format!("{} (Active)", prof.name)
+                } else {
+                    prof.name.clone()
+                };
                 if ui
                     .add(
-                        Button::new(&prof.name)
+                        Button::new(&lbl)
+                            .id(Id::new(("aether-prof-switch", prof.id.as_str())))
                             .icon(Icon::User)
                             .small()
                             .selected(active)
                             .static_press(),
                     )
                     .clicked
+                    && !active
                 {
                     output.commands.push(AppCommand::SwitchProfile {
+                        profile_id: prof.id.clone(),
+                    });
+                }
+                if !active
+                    && prof.id != "default"
+                    && ui
+                        .add(
+                            Button::icon_only(Icon::Trash)
+                                .id(Id::new(("aether-prof-del", prof.id.as_str())))
+                                .small()
+                                .static_press(),
+                        )
+                        .on_hover_text(ui, &format!("Delete profile \"{}\"", prof.name))
+                        .clicked
+                {
+                    output.commands.push(AppCommand::DeleteProfile {
                         profile_id: prof.id.clone(),
                     });
                 }
@@ -1049,6 +1192,7 @@ fn render_containers_profiles_section(
         });
 
         ui.horizontal(|ui| {
+            ui.spacing = 8.0;
             let focus_mem = Id::new("aether-new-profile-focused");
             let was_focused = ui.ctx.get::<bool>(focus_mem);
             let w = (ui.available_width() - 150.0).max(160.0);
@@ -1071,20 +1215,90 @@ fn render_containers_profiles_section(
                 new_profile_input.clear();
             }
         });
+    });
 
-        ui.separator();
-        ui.strong("Isolated Containers");
+    glass_card(ui, props.glass_active, |ui| {
+        ui.spacing = 10.0;
+        ui.strong(&format!("Containers in Profile \"{active_prof_name}\""));
+        ui.caption(
+            "Containers isolate cookies, storage, IndexedDB, browsing history, Most Visited sites, and Side Web Panels side-by-side inside this Profile without switching Profiles.",
+        );
         for c in &state.config.containers {
             let dot = parse_hex_color(&c.color_hex).unwrap_or(ui.ctx.theme.accent);
+            let vec_icon = container_vector_icon(&c.icon_key);
             ui.horizontal(|ui| {
-                let d_rect = ui.allocate(Vec2::splat(16.0));
-                ui.painter().fill(d_rect.shrink(3.0), Corner::Capsule, dot);
-                ui.strong(&c.name);
-                ui.caption(&format!(
-                    "userContextId={} • Profile: {}",
-                    c.id, c.assigned_profile
-                ));
+                ui.spacing = 6.0;
+                let badge_r = ui.allocate(vec2(26.0, 22.0));
+                {
+                    let mut p = ui.painter();
+                    p.fill(badge_r, Corner::Radius(6.0), dot.alpha(0.22));
+                    p.stroke(badge_r, Corner::Radius(6.0), 1.0, dot.alpha(0.65));
+                    p.icon(badge_r.center(), 13.0, vec_icon, dot);
+                }
+                if !c.emoji.trim().is_empty() {
+                    ui.strong(&format!("{} {}", c.emoji.trim(), c.name));
+                } else {
+                    ui.strong(&c.name);
+                }
+                ui.caption(&format!("id={}", c.id));
                 ui.spacer();
+                let sym_lbl = if !c.emoji.trim().is_empty() {
+                    format!("{} Symbol", c.emoji.trim())
+                } else {
+                    "Symbol".to_owned()
+                };
+                let sym_btn = ui.add(
+                    Button::new(&sym_lbl)
+                        .id(Id::new(("cont-sym-btn", c.id)))
+                        .icon(vec_icon)
+                        .small()
+                        .static_press(),
+                );
+                let sym_pop = Id::new(("aether-cont-sym-pop", c.id));
+                if sym_btn.clicked {
+                    ui.ctx.toggle_popup(sym_pop);
+                }
+                if let Some((next_emoji, next_icon_key)) = container_symbol_picker_popout(
+                    ui.ctx,
+                    sym_pop,
+                    sym_btn.rect,
+                    &c.emoji,
+                    &c.icon_key,
+                    dot,
+                ) {
+                    output.commands.push(AppCommand::UpdateContainer {
+                        id: c.id,
+                        name: c.name.clone(),
+                        color_hex: c.color_hex.clone(),
+                        emoji: next_emoji,
+                        icon_key: next_icon_key,
+                        assigned_profile: c.assigned_profile.clone(),
+                    });
+                }
+
+                let col_btn = ui.add(
+                    Button::new("Color")
+                        .id(Id::new(("cont-col-btn", c.id)))
+                        .small()
+                        .tinted(dot)
+                        .static_press(),
+                );
+                let col_pop = Id::new(("aether-cont-col-pop", c.id));
+                if col_btn.clicked {
+                    ui.ctx.toggle_popup(col_pop);
+                }
+                if let Some(next_hex) =
+                    container_color_picker_popout(ui.ctx, col_pop, col_btn.rect, &c.color_hex)
+                {
+                    output.commands.push(AppCommand::UpdateContainer {
+                        id: c.id,
+                        name: c.name.clone(),
+                        color_hex: next_hex,
+                        emoji: c.emoji.clone(),
+                        icon_key: c.icon_key.clone(),
+                        assigned_profile: c.assigned_profile.clone(),
+                    });
+                }
                 if ui
                     .add(Button::new("Open Tab Here").small().static_press())
                     .clicked
@@ -1112,43 +1326,78 @@ fn render_containers_profiles_section(
             });
         }
 
-        // Create container row.
-        let prof_idx_mem = Id::new("aether-new-container-prof-idx");
-        let col_idx_mem = Id::new("aether-new-container-col-idx");
-        let mut prof_idx: usize = ui.ctx.get(prof_idx_mem);
-        let mut col_idx: usize = ui.ctx.get(col_idx_mem);
-        let palette = ["#3B82F6", "#8B5CF6", "#EC4899", "#F59E0B", "#10B981"];
-        let chosen_color = palette[col_idx % palette.len()];
-        let chosen_profile = state
-            .config
-            .profiles
-            .get(prof_idx % state.config.profiles.len().max(1))
-            .map(|p| p.id.as_str())
-            .unwrap_or("default")
-            .to_owned();
+        // Create container row with unified Symbol & Liquid Glass Color picker popouts.
+        let new_col_mem = Id::new("aether-new-container-color-hex");
+        let new_emoji_mem = Id::new("aether-new-container-emoji");
+        let new_icon_mem = Id::new("aether-new-container-icon-key");
+        let mut chosen_color: String = ui.ctx.get(new_col_mem);
+        if chosen_color.is_empty() {
+            chosen_color = CONTAINER_COLOR_PRESETS[0].to_owned();
+        }
+        let chosen_col_val = parse_hex_color(&chosen_color).unwrap_or(ui.ctx.theme.accent);
+        let mut chosen_emoji: String = ui.ctx.get(new_emoji_mem);
+        let mut chosen_icon_key: String = ui.ctx.get(new_icon_mem);
+        if chosen_icon_key.is_empty() {
+            chosen_icon_key = CONTAINER_ICON_PRESETS[0].0.to_owned();
+        }
+        let chosen_vec_icon = container_vector_icon(&chosen_icon_key);
 
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 330.0).max(120.0);
+            ui.spacing = 8.0;
+            let w = (ui.available_width() - 320.0).max(120.0);
             ui.add(
                 TextEdit::new(container_name_input)
                     .hint("New container name (e.g. Dev / School)")
                     .width(w),
             );
-            if ui
-                .add(
-                    Button::new(&format!("Profile: {chosen_profile}"))
-                        .small()
-                        .static_press(),
-                )
-                .clicked
+            let sym_btn_lbl = if !chosen_emoji.trim().is_empty() {
+                format!("{} Symbol", chosen_emoji.trim())
+            } else {
+                "Symbol".to_owned()
+            };
+            let new_sym_btn = ui.add(
+                Button::new(&sym_btn_lbl)
+                    .id(Id::new("aether-new-cont-sym-btn"))
+                    .icon(chosen_vec_icon)
+                    .small()
+                    .static_press(),
+            );
+            let new_sym_pop = Id::new("aether-new-cont-sym-pop");
+            if new_sym_btn.clicked {
+                ui.ctx.toggle_popup(new_sym_pop);
+            }
+            if let Some((e, ik)) = container_symbol_picker_popout(
+                ui.ctx,
+                new_sym_pop,
+                new_sym_btn.rect,
+                &chosen_emoji,
+                &chosen_icon_key,
+                chosen_col_val,
+            ) {
+                chosen_emoji = e;
+                chosen_icon_key = ik;
+                ui.ctx.set(new_emoji_mem, chosen_emoji.clone());
+                ui.ctx.set(new_icon_mem, chosen_icon_key.clone());
+            }
+
+            let new_col_btn = ui.add(
+                Button::new("Color")
+                    .id(Id::new("aether-new-cont-col-btn"))
+                    .small()
+                    .tinted(chosen_col_val)
+                    .static_press(),
+            );
+            let new_col_pop = Id::new("aether-new-cont-col-pop");
+            if new_col_btn.clicked {
+                ui.ctx.toggle_popup(new_col_pop);
+            }
+            if let Some(hex) =
+                container_color_picker_popout(ui.ctx, new_col_pop, new_col_btn.rect, &chosen_color)
             {
-                prof_idx = prof_idx.wrapping_add(1);
-                ui.ctx.set(prof_idx_mem, prof_idx);
+                chosen_color = hex;
+                ui.ctx.set(new_col_mem, chosen_color.clone());
             }
-            if ui.add(Button::new("Color").small().static_press()).clicked {
-                col_idx = col_idx.wrapping_add(1);
-                ui.ctx.set(col_idx_mem, col_idx);
-            }
+
             if ui
                 .add(Button::new("+ Add Container").small().static_press())
                 .clicked
@@ -1156,8 +1405,10 @@ fn render_containers_profiles_section(
             {
                 output.commands.push(AppCommand::AddContainer {
                     name: container_name_input.trim().to_owned(),
-                    color_hex: chosen_color.to_owned(),
-                    assigned_profile: chosen_profile,
+                    color_hex: chosen_color,
+                    emoji: chosen_emoji,
+                    icon_key: chosen_icon_key,
+                    assigned_profile: state.profile.name.clone(),
                 });
                 container_name_input.clear();
             }
@@ -1274,7 +1525,7 @@ fn render_privacy_section(
         matched_anchor_y = Some((ui.cursor.y - scroll_origin_y).max(0.0));
     }
     glass_card(ui, props.glass_active, |ui| {
-        ui.spacing = 8.0;
+        ui.spacing = 10.0;
         ui.horizontal(|ui| {
             ui.strong("Adblock & Privacy");
             ui.spacer();
@@ -1295,6 +1546,14 @@ fn render_privacy_section(
 
         let mut next_priv = privacy.clone();
         let mut priv_changed = false;
+
+        SettingsRow::new("Anti-Adblock Spoofing (surrogates & detector bypass)")
+            .icon(Icon::Shield, Color::rgb(0.26, 0.56, 0.96))
+            .show(ui, |ui| {
+                priv_changed |= ui
+                    .add(Toggle::new(&mut next_priv.adblock_spoof_enabled))
+                    .changed();
+            });
 
         SettingsRow::new("Zero Telemetry (block Mozilla healthreport & pings)")
             .icon(Icon::Lock, Color::rgb(0.22, 0.72, 0.45))
@@ -1396,6 +1655,23 @@ fn render_privacy_section(
                 }
             });
         }
+
+        if !state.config.privacy.adblock_site_exceptions.is_empty() {
+            ui.caption("Paused sites (shield bypassed)");
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                for host in &state.config.privacy.adblock_site_exceptions {
+                    if ui
+                        .add(Button::new(host).icon(Icon::Close).small().static_press())
+                        .clicked
+                    {
+                        output
+                            .commands
+                            .push(AppCommand::ToggleAdblockSiteException(host.clone()));
+                    }
+                }
+            });
+        }
     });
 
     // Granular Clear Browsing Data Card.
@@ -1403,7 +1679,7 @@ fn render_privacy_section(
         matched_anchor_y = Some((ui.cursor.y - scroll_origin_y).max(0.0));
     }
     glass_card(ui, props.glass_active, |ui| {
-        ui.spacing = 8.0;
+        ui.spacing = 10.0;
         ui.strong("Clear Browsing Data");
         ui.caption("Selectively erase history, cookies, saved logins/passwords, Gecko cache, and search autocomplete index.");
 
@@ -1482,7 +1758,7 @@ fn render_privacy_section(
         matched_anchor_y = Some((ui.cursor.y - scroll_origin_y).max(0.0));
     }
     glass_card(ui, props.glass_active, |ui| {
-        ui.spacing = 8.0;
+        ui.spacing = 10.0;
         ui.horizontal(|ui| {
             ui.strong("All Site Settings & Stored Permissions");
             ui.spacer();
@@ -1583,6 +1859,37 @@ fn render_search_downloads_section(
                 }
             });
 
+        SettingsRow::new("New Tab & Blank Tab destination")
+            .icon(Icon::Tabs, Color::rgb(0.28, 0.56, 0.96))
+            .show(ui, |ui| {
+                let mut nt_idx = match browser.new_tab_behavior {
+                    crate::config::NewTabBehavior::AetherStart => 0,
+                    crate::config::NewTabBehavior::SearchEngineHome => 1,
+                    crate::config::NewTabBehavior::BlankPage => 2,
+                };
+                if ui
+                    .add(
+                        Segmented::new(
+                            &mut nt_idx,
+                            &["Aether Start", "Search Engine Site", "Blank Page"],
+                        )
+                        .id(Id::new("aether-new-tab-behavior-seg"))
+                        .width(360.0),
+                    )
+                    .changed()
+                {
+                    let mut next = browser.clone();
+                    next.new_tab_behavior = match nt_idx {
+                        1 => crate::config::NewTabBehavior::SearchEngineHome,
+                        2 => crate::config::NewTabBehavior::BlankPage,
+                        _ => crate::config::NewTabBehavior::AetherStart,
+                    };
+                    output
+                        .commands
+                        .push(AppCommand::UpdateBrowserSettings(next));
+                }
+            });
+
         ui.horizontal(|ui| {
             let focus_mem = Id::new("aether-homepage-focused");
             let was_focused = ui.ctx.get::<bool>(focus_mem);
@@ -1675,6 +1982,63 @@ fn render_search_downloads_section(
                 }
             });
 
+        SettingsRow::new("Developer Mode (DevTools, Inspect Element, F12 / Ctrl+Shift+I / Ctrl+U)")
+            .icon(Icon::Sliders, Color::rgb(0.56, 0.42, 0.94))
+            .show(ui, |ui| {
+                let mut dev = browser.developer_mode;
+                if ui.add(Toggle::new(&mut dev)).changed() {
+                    output.commands.push(AppCommand::SetDeveloperMode(dev));
+                }
+            });
+
+        if browser.developer_mode {
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                if ui
+                    .add(
+                        Button::new("Open DevTools (F12)")
+                            .icon(Icon::Sliders)
+                            .small()
+                            .static_press(),
+                    )
+                    .clicked
+                {
+                    output.commands.push(AppCommand::OpenDevTools {
+                        tool_id: "inspector".to_owned(),
+                        inspect_element: false,
+                    });
+                }
+                if ui
+                    .add(Button::new("Console (Ctrl+Shift+J)").small().static_press())
+                    .clicked
+                {
+                    output.commands.push(AppCommand::OpenDevTools {
+                        tool_id: "webconsole".to_owned(),
+                        inspect_element: false,
+                    });
+                }
+                if ui
+                    .add(
+                        Button::new("View Source (Ctrl+U)")
+                            .icon(Icon::File)
+                            .small()
+                            .static_press(),
+                    )
+                    .clicked
+                {
+                    output.commands.push(AppCommand::ViewPageSource);
+                }
+                if ui
+                    .add(Button::new("about:config Flags").small().static_press())
+                    .clicked
+                {
+                    output
+                        .commands
+                        .push(AppCommand::OpenSettingsPage { flags: true });
+                }
+            });
+        }
+
         SettingsRow::new("Always ask before saving downloads")
             .icon(Icon::Download, Color::rgb(0.20, 0.68, 0.48))
             .show(ui, |ui| {
@@ -1721,7 +2085,7 @@ fn render_search_downloads_section(
     });
 
     glass_card(ui, props.glass_active, |ui| {
-        ui.spacing = 8.0;
+        ui.spacing = 10.0;
         ui.strong("Omnisearch & Quick Shortcuts");
         ui.caption("Search the web, or type a prefix like w/, y/, or r/ directly in any Address Bar or Ctrl+T Search Bar (use {query} in URLs):");
         for (idx, spec) in state.config.search_aliases.iter().enumerate() {
@@ -1789,7 +2153,7 @@ fn render_search_downloads_section(
 
     // Reset Browser First Launch Card.
     glass_card(ui, props.glass_active, |ui| {
-        ui.spacing = 8.0;
+        ui.spacing = 10.0;
         let confirm_mem = Id::new("aether-reset-confirm");
         let confirming: bool = ui.ctx.get(confirm_mem);
         ui.horizontal(|ui| {
@@ -1827,6 +2191,111 @@ fn render_search_downloads_section(
                 }
             }
         });
+    });
+}
+
+fn render_shortcuts_section(
+    ui: &mut Ui,
+    props: &SettingsPageProps<'_>,
+    recording: &mut Option<ShortcutAction>,
+    search_q: &str,
+    output: &mut SettingsPageOutput,
+) {
+    let config = &props.state.config;
+    glass_card(ui, props.glass_active, |ui| {
+        ui.spacing = 10.0;
+        ui.horizontal(|ui| {
+            ui.strong("Keyboard Shortcuts");
+            ui.spacer();
+            if recording.is_some() {
+                ui.caption("Press new key combination (Esc cancels)…");
+                if ui
+                    .add(Button::new("Cancel Capture").small().static_press())
+                    .clicked
+                {
+                    *recording = None;
+                }
+            }
+            if ui
+                .add(
+                    Button::new("Reset All")
+                        .icon(Icon::RotateCcw)
+                        .small()
+                        .static_press(),
+                )
+                .clicked
+            {
+                *recording = None;
+                output.commands.push(AppCommand::ResetAllShortcuts);
+            }
+        });
+        ui.caption("Click any shortcut pill or Edit to rebind and save it immediately. Standard secondary aliases (F5, F6, Alt+D, Ctrl+Shift+N, Ctrl+[/]) remain active when unclaimed.");
+
+        let categories = [
+            "Search",
+            "Tabs",
+            "Navigation",
+            "View",
+            "Browser & Sidebar",
+            "Developer",
+        ];
+        for cat in categories {
+            let matching: Vec<ShortcutAction> = ShortcutAction::ALL
+                .iter()
+                .copied()
+                .filter(|&a| a.category() == cat)
+                .filter(|&a| {
+                    search_q.is_empty()
+                        || a.title().to_ascii_lowercase().contains(search_q)
+                        || a.category().to_ascii_lowercase().contains(search_q)
+                        || config
+                            .shortcut(a)
+                            .label()
+                            .to_ascii_lowercase()
+                            .contains(search_q)
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            ui.separator();
+            ui.caption(cat);
+            for action in matching {
+                let current = config.shortcut(action);
+                let is_default = current == action.default_binding();
+                let is_recording = *recording == Some(action);
+                ui.horizontal(|ui| {
+                    ui.spacing = 8.0;
+                    ui.label(action.title());
+                    ui.spacer();
+                    let pill_label = if is_recording {
+                        "Press key… (Esc)".to_owned()
+                    } else {
+                        current.label()
+                    };
+                    if ui
+                        .add(
+                            Button::new(&pill_label)
+                                .icon(Icon::Keyboard)
+                                .small()
+                                .selected(is_recording || !is_default)
+                                .static_press(),
+                        )
+                        .clicked
+                    {
+                        *recording = if is_recording { None } else { Some(action) };
+                    }
+                    if !is_default
+                        && ui
+                            .add(Button::icon_only(Icon::RotateCcw).small().static_press())
+                            .clicked
+                    {
+                        *recording = None;
+                        output.commands.push(AppCommand::ResetShortcut(action));
+                    }
+                });
+            }
+        }
     });
 }
 
@@ -1914,7 +2383,7 @@ fn render_extensions_section(
                     p.icon(badge.center(), 15.0, Icon::Grid, col);
                 }
                 ui.scope(|ui| {
-                    ui.spacing = 1.0;
+                    ui.spacing = 2.0;
                     ui.strong(&format!("{}  v{}", ext.name, ext.version));
                     ui.caption(&format!(
                         "{} • {}",
@@ -2047,7 +2516,7 @@ fn render_flags_section(
 
     // Live Mozilla Gecko Preferences (`about:config` / `Services.prefs`).
     glass_card(ui, glass_active, |ui| {
-        ui.spacing = 8.0;
+        ui.spacing = 10.0;
         ui.horizontal(|ui| {
             ui.strong("Mozilla Gecko Runtime Preferences (about:config)");
             ui.spacer();
@@ -2095,7 +2564,7 @@ fn render_flags_section(
             ui.horizontal(|ui| {
                 ui.spacing = 8.0;
                 ui.scope(|ui| {
-                    ui.spacing = 1.0;
+                    ui.spacing = 2.0;
                     if pref.modified {
                         ui.strong(&pref.name);
                     } else {
@@ -2148,10 +2617,171 @@ fn glass_card(ui: &mut Ui, glass_active: bool, f: impl FnOnce(&mut Ui)) {
     if glass_active {
         let mut m = ui.ctx.theme.regular;
         m.rim *= 0.85;
-        ui.glass_panel(m, f);
+        ui.glass_panel(m, |ui| {
+            ui.spacing = 10.0;
+            f(ui);
+        });
     } else {
-        ui.card(f);
+        ui.card(|ui| {
+            ui.spacing = 10.0;
+            f(ui);
+        });
     }
+}
+
+fn container_symbol_picker_popout(
+    ctx: &mut Context,
+    pop_id: Id,
+    anchor: Rect,
+    cur_emoji: &str,
+    cur_icon_key: &str,
+    accent_hint: Color,
+) -> Option<(String, String)> {
+    let mut result: Option<(String, String)> = None;
+    rust_glass::widgets::popup::popup_below(
+        ctx,
+        pop_id,
+        anchor,
+        Corner::Radius(12.0),
+        276.0,
+        |ui| {
+            ui.spacing = 8.0;
+            ui.strong("Choose Container Symbol");
+            ui.caption("Pick an icon or emoji");
+            ui.separator();
+
+            ui.caption("Icons");
+            for row_items in CONTAINER_ICON_PRESETS.chunks(6) {
+                ui.horizontal(|ui| {
+                    ui.spacing = 6.0;
+                    for (key, label) in row_items {
+                        let selected = cur_emoji.trim().is_empty() && cur_icon_key == *key;
+                        let icon = container_vector_icon(key);
+                        let mut btn = Button::icon_only(icon).small().static_press();
+                        if selected {
+                            btn = btn.tinted(accent_hint).selected(true);
+                        }
+                        let resp = ui.add(btn).on_hover_text(ui, label);
+                        if resp.clicked {
+                            ui.ctx.set_popup(pop_id, false);
+                            result = Some((String::new(), (*key).to_owned()));
+                        }
+                    }
+                });
+            }
+
+            ui.separator();
+            ui.caption("Emojis");
+            for row_items in CONTAINER_EMOJI_PRESETS.chunks(6) {
+                ui.horizontal(|ui| {
+                    ui.spacing = 6.0;
+                    for em in row_items {
+                        if em.trim().is_empty() {
+                            continue;
+                        }
+                        let selected = cur_emoji.trim() == *em;
+                        let mut btn = Button::new(em).small().static_press();
+                        if selected {
+                            btn = btn.tinted(accent_hint).selected(true);
+                        }
+                        if ui.add(btn).clicked {
+                            ui.ctx.set_popup(pop_id, false);
+                            let keep_icon = if cur_icon_key.is_empty() {
+                                "user"
+                            } else {
+                                cur_icon_key
+                            };
+                            result = Some(((*em).to_owned(), keep_icon.to_owned()));
+                        }
+                    }
+                });
+            }
+        },
+    );
+    result
+}
+
+fn container_color_picker_popout(
+    ctx: &mut Context,
+    pop_id: Id,
+    anchor: Rect,
+    cur_hex: &str,
+) -> Option<String> {
+    let mut picked: Option<String> = None;
+    rust_glass::widgets::popup::popup_below(
+        ctx,
+        pop_id,
+        anchor,
+        Corner::Radius(12.0),
+        248.0,
+        |ui| {
+            ui.spacing = 8.0;
+            ui.strong("Container Glass Color");
+            ui.separator();
+            for row in CONTAINER_COLOR_PRESETS.chunks(4) {
+                ui.horizontal(|ui| {
+                    ui.spacing = 8.0;
+                    for preset_hex in row {
+                        let c = parse_hex_color(preset_hex).unwrap_or(ui.ctx.theme.accent);
+                        let selected = cur_hex.eq_ignore_ascii_case(preset_hex);
+                        let r = ui.allocate(Vec2::splat(44.0));
+                        let resp = ui.interact(
+                            Id::new(("cont-swatch", *preset_hex)),
+                            r,
+                            rust_glass::context::Sense::Click,
+                        );
+                        if resp.hovered {
+                            ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+                        }
+                        let mat = ui.ctx.theme.regular.tinted(c.alpha(0.72));
+                        let mut g = rust_glass::material::Glass::new(
+                            r.shrink(if resp.hovered { 1.0 } else { 2.0 }),
+                            Corner::Capsule,
+                            mat,
+                        );
+                        let _ = ui.ctx.prepare_glass(
+                            Id::new(("cont-swatch-g", *preset_hex)),
+                            &mut g,
+                            false,
+                        );
+                        {
+                            let mut p = ui.painter();
+                            p.glass(&g);
+                            p.fill(r.shrink(3.0), Corner::Capsule, c.alpha(0.84));
+                            p.stroke(
+                                r.shrink(2.5),
+                                Corner::Capsule,
+                                if selected { 2.0 } else { 1.0 },
+                                if selected {
+                                    Color::WHITE
+                                } else {
+                                    Color::white(0.35)
+                                },
+                            );
+                            if selected {
+                                p.icon(r.center(), 14.0, Icon::Check, c.contrast_ink());
+                            }
+                        }
+                        if resp.clicked {
+                            ui.ctx.set_popup(pop_id, false);
+                            picked = Some((*preset_hex).to_owned());
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            let mut custom_c = parse_hex_color(cur_hex).unwrap_or(ui.ctx.theme.accent);
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                ui.label("Custom Hex");
+                ui.spacer();
+                if ui.add(ColorPicker::new(&mut custom_c)).changed() {
+                    picked = Some(color_to_hex(custom_c));
+                }
+            });
+        },
+    );
+    picked
 }
 
 fn droplet_slider(
@@ -2165,7 +2795,11 @@ fn droplet_slider(
     ui.scope(|ui| {
         ui.spacing = 4.0;
         ui.horizontal(|ui| {
-            ui.label(label);
+            if ui.enabled {
+                ui.label(label);
+            } else {
+                ui.secondary(label);
+            }
             ui.spacer();
             ui.caption(display_val);
         });
@@ -2240,7 +2874,7 @@ fn render_about_section(
 
     // 2. GitHub Releases & Multi-Branch Update Card
     glass_card(ui, props.glass_active, |ui| {
-        ui.spacing = 8.0;
+        ui.spacing = 10.0;
         ui.horizontal(|ui| {
             ui.scope(|ui| {
                 ui.spacing = 2.0;
@@ -2251,7 +2885,26 @@ fn render_about_section(
                 ));
             });
             ui.spacer();
-            if ui
+            if cur_channel.is_source_channel() {
+                let src_lbl = if upd.source_updating {
+                    "Syncing Source…".to_owned()
+                } else {
+                    format!("Update from Source ({})", cur_channel.branch_name())
+                };
+                if ui
+                    .add(
+                        Button::new(&src_lbl)
+                            .icon(Icon::Download)
+                            .small()
+                            .static_press(),
+                    )
+                    .clicked
+                    && !upd.source_updating
+                    && !upd.checking
+                {
+                    output.commands.push(AppCommand::UpdateFromSource);
+                }
+            } else if ui
                 .add(
                     Button::new("Install Package (.exe)…")
                         .icon(Icon::Folder)
@@ -2279,6 +2932,7 @@ fn render_about_section(
                 .clicked
                 && !upd.checking
                 && !upd.downloading
+                && !upd.source_updating
             {
                 output.commands.push(AppCommand::CheckForUpdates);
             }
@@ -2318,6 +2972,46 @@ fn render_about_section(
                     output.commands.push(AppCommand::SetAutoCheckUpdates(auto));
                 }
             });
+
+        if cur_channel.is_source_channel() {
+            let detected = crate::updater::detect_source_repo_dir(
+                state.config.updater.source_repo_dir.as_deref(),
+            );
+            let dir_display = state
+                .config
+                .updater
+                .source_repo_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| detected.as_ref().map(|p| p.display().to_string()))
+                .unwrap_or_else(|| {
+                    crate::updater::default_managed_source_dir(cur_channel.branch_name())
+                        .display()
+                        .to_string()
+                });
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                ui.caption(&format!(
+                    "Source-code update mode (builds '{}' with Cargo): {}",
+                    cur_channel.branch_name(),
+                    dir_display
+                ));
+                ui.spacer();
+                if ui
+                    .add(
+                        Button::new("Source Folder…")
+                            .icon(Icon::Folder)
+                            .small()
+                            .static_press(),
+                    )
+                    .clicked
+                    && !upd.source_updating
+                {
+                    output.commands.push(AppCommand::BrowseSourceRepoDir);
+                }
+            });
+        }
 
         if let Some(msg) = &upd.status_message {
             ui.secondary(msg);
@@ -2379,9 +3073,10 @@ fn render_about_section(
                 }
             }
 
-            if res.latest_release.is_some()
-                || res.update_available
-                || upd.downloaded_installer.is_some()
+            if !cur_channel.is_source_channel()
+                && (res.latest_release.is_some()
+                    || res.update_available
+                    || upd.downloaded_installer.is_some())
             {
                 let rel_url = res
                     .latest_release
@@ -2460,6 +3155,34 @@ fn render_about_section(
                         });
                     }
                 });
+            } else if cur_channel.is_source_channel() && res.update_available {
+                ui.horizontal(|ui| {
+                    ui.spacing = 8.0;
+                    ui.caption(&format!(
+                        "Branch '{}' is ready to update from source code.",
+                        res.branch_name
+                    ));
+                    ui.spacer();
+                    let src_btn_lbl = if upd.source_updating {
+                        "Syncing Source…".to_owned()
+                    } else {
+                        format!("Pull & Rebuild ({})", res.branch_name)
+                    };
+                    if ui
+                        .add(
+                            Button::new(&src_btn_lbl)
+                                .icon(Icon::Download)
+                                .prominent()
+                                .small()
+                                .static_press(),
+                        )
+                        .clicked
+                        && !upd.source_updating
+                        && !upd.checking
+                    {
+                        output.commands.push(AppCommand::UpdateFromSource);
+                    }
+                });
             }
 
             if let Some(commit) = &res.main_commit {
@@ -2476,6 +3199,15 @@ fn render_about_section(
                         commit.short_sha, commit.message
                     ));
                     ui.spacer();
+                    if ui
+                        .add(Button::new("View Branch").small().static_press())
+                        .clicked
+                    {
+                        output.commands.push(AppCommand::NewTab {
+                            url: Some(crate::version::branch_tree_url(bname)),
+                            private_mode: false,
+                        });
+                    }
                     if ui
                         .add(Button::new("View Commit").small().static_press())
                         .clicked
@@ -2496,7 +3228,7 @@ fn render_about_section(
 
     // 3. Author & Liquid Glass Components Card
     glass_card(ui, props.glass_active, |ui| {
-        ui.spacing = 8.0;
+        ui.spacing = 10.0;
         ui.strong("Creator & Open-Source Attribution");
 
         ui.horizontal(|ui| {
@@ -2561,7 +3293,7 @@ fn render_about_section(
 
     // 4. Changelog Card (shows ONLY 2 latest versions by default; rest in expandable module)
     glass_card(ui, props.glass_active, |ui| {
-        ui.spacing = 8.0;
+        ui.spacing = 10.0;
         ui.horizontal(|ui| {
             ui.strong("Changelog");
             ui.spacer();
@@ -2572,7 +3304,7 @@ fn render_about_section(
         let render_entry =
             |ui: &mut Ui, entry: &crate::version::ChangelogEntry, badge: Option<&str>| {
                 ui.scope(|ui| {
-                    ui.spacing = 3.0;
+                    ui.spacing = 4.0;
                     ui.horizontal(|ui| {
                         ui.spacing = 8.0;
                         ui.strong(&format!("v{}", entry.version));

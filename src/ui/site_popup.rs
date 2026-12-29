@@ -59,7 +59,7 @@ pub fn render_site_privacy_popup(
     let mut sec_open: bool = ctx.get(sec_mem);
 
     popup_below(ctx, pop_id, anchor, Corner::Radius(9.0), 336.0, |ui| {
-        ui.spacing = 9.0;
+        ui.spacing = 8.0;
 
         // Top quick actions (no duplicate Reload or Appearance controls).
         ui.grid(2, 6.0, |ui, col| match col {
@@ -117,7 +117,7 @@ pub fn render_site_privacy_popup(
                             p.icon(icon_r.center(), 14.0, perm_icon, icon_col);
                         }
                         ui.scope(|ui| {
-                            ui.spacing = 1.0;
+                            ui.spacing = 2.0;
                             ui.strong(&format!("{} tries to:", req.origin));
                             ui.caption(perm_label);
                         });
@@ -256,6 +256,18 @@ pub fn render_site_privacy_popup(
             adblock_on.then_some(Color::rgb(0.26, 0.56, 0.96)),
         ) {
             commands.push(AppCommand::SetAdblockEnabled(!adblock_on));
+        }
+
+        let spoof_on = state.config.privacy.adblock_spoof_enabled;
+        if perm_list_row(
+            ui,
+            (id_source, "adblock_spoof"),
+            Icon::Shield,
+            "Anti-Adblock Spoofing",
+            if spoof_on { "Active" } else { "Off" },
+            spoof_on.then_some(Color::rgb(0.22, 0.72, 0.45)),
+        ) {
+            commands.push(AppCommand::SetAdblockSpoofEnabled(!spoof_on));
         }
 
         ui.separator();
@@ -534,7 +546,7 @@ pub fn render_extensions_action_rows(
         let is_pinned = pinned_extensions.contains(&ext.id);
         let mut en = ext.enabled;
         ui.horizontal(|ui| {
-            ui.spacing = 5.0;
+            ui.spacing = 6.0;
             let trigger_resp = ui.add(
                 Button::new(&ext.name)
                     .id(Id::new(("ext-row-action", ext.id.as_str())))

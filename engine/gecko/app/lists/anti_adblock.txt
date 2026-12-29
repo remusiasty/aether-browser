@@ -1,0 +1,44 @@
+[Adblock Plus 2.0]
+! Title: Aether Built-In Anti-Adblock Spoofing & Surrogate Rules
+! License: GPLv3 / MPL-2.0
+
+! Google Ad & Publisher SDK Surrogates (return working stubs instead of aborting)
+||pagead2.googlesyndication.com/pagead/js/adsbygoogle.js$script,redirect=adsbygoogle
+||pagead2.googlesyndication.com/pagead/$script,redirect=adsbygoogle
+||securepubads.g.doubleclick.net/tag/js/gpt.js$script,redirect=gpt
+||www.googletagservices.com/tag/js/gpt.js$script,redirect=gpt
+||fundingchoicesmessages.google.com/$script,redirect=noop-js
+||imasdk.googleapis.com/$script,redirect=ima
+
+! Analytics & Tag Manager Surrogates
+||www.google-analytics.com/analytics.js$script,redirect=ga
+||www.google-analytics.com/ga.js$script,redirect=ga
+||www.googletagmanager.com/gtag/js$script,redirect=ga
+||www.googletagmanager.com/gtm.js$script,redirect=gtm
+
+! Ad Bidding & Native Network Surrogates
+||static.criteo.net/$script,redirect=criteo
+||cdn.taboola.com/libtrc/$script,redirect=noop-js
+||widgets.outbrain.com/$script,redirect=noop-js
+
+! Common Anti-Adblock Detector Scripts & Bait Probes
+/blockadblock.$script,redirect=blockadblock
+/fuckadblock.$script,redirect=blockadblock
+/sniffadblock.$script,redirect=blockadblock
+/adblockdetector$script,redirect=blockadblock
+/pagead/js/$script,redirect=adsbygoogle
+/show_ads.js$script,redirect=adsbygoogle
+/ads/adview$script,redirect=noop-js
+/adserver/$script,redirect=noop-js
+/ads.js$script,redirect=noop-js
+/adframe.js$script,redirect=noop-js
+/showads.js$script,redirect=noop-js
+/advertisement.js$script,redirect=noop-js
+/tracker.js$script,redirect=noop-js
+/pixel/track$image,redirect=blank-gif
+
+! Safe Anti-Adblock Probe Constants (read by inline detector snippets)
+##+js(set-constant, canRunAds, true)
+##+js(set-constant, canRunAds2, true)
+##+js(set-constant, isAdBlockActive, false)
+##+js(set-constant, noAdBlock, true)

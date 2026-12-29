@@ -245,6 +245,8 @@ pub enum HostCommand {
     MinimizeWindow,
     /// Toggle maximized state of the OS window.
     ToggleMaximizeWindow,
+    /// Toggle borderless fullscreen state of the OS window.
+    ToggleFullscreenWindow,
     /// Begin OS window resize along edge code (`0..8`).
     StartResize(u8),
 }
@@ -276,6 +278,25 @@ pub(crate) struct ImageUpload {
     pub stream: bool,
 }
 
+pub(crate) struct ImageRectUpload {
+    pub id: ImageId,
+    pub full_w: u32,
+    pub full_h: u32,
+    pub x: u32,
+    pub y: u32,
+    pub rw: u32,
+    pub rh: u32,
+    pub data: Vec<u8>,
+    pub bgra: bool,
+}
+
+pub(crate) struct GpuTextureCopy {
+    pub id: ImageId,
+    pub w: u32,
+    pub h: u32,
+    pub src: wgpu::Texture,
+}
+
 /// The state of one window. Every widget reads and writes it.
 ///
 /// [`App::update`](crate::App::update) gets it each frame. Most code reaches
@@ -301,6 +322,9 @@ pub struct Context {
     pub gpu_name: String,
     /// Whether the active GPU adapter is software or known legacy hardware.
     pub gpu_is_low_end: bool,
+    pub(crate) gpu_backend: Option<wgpu::Backend>,
+    pub(crate) wgpu_device: Option<wgpu::Device>,
+    pub(crate) wgpu_queue: Option<wgpu::Queue>,
     /// Number of the current frame.
     pub frame: u64,
     /// The window, in points. Its top left corner is `(0, 0)`.
@@ -318,6 +342,8 @@ pub struct Context {
     /// Requests to the window host, handled after the frame.
     pub host_commands: Vec<HostCommand>,
     pub(crate) uploads: Vec<ImageUpload>,
+    pub(crate) rect_uploads: Vec<ImageRectUpload>,
+    pub(crate) gpu_copies: Vec<GpuTextureCopy>,
     pub(crate) removed_images: Vec<ImageId>,
     /// Caret of the focused text field, where an input method shows its
     /// candidates. The field sets it every frame it has focus. A password
@@ -440,6 +466,9 @@ impl Context {
             window_maximized: false,
             gpu_name: String::new(),
             gpu_is_low_end: false,
+            gpu_backend: None,
+            wgpu_device: None,
+            wgpu_queue: None,
             frame: 0,
             screen: Rect::default(),
             pixels_per_point: 1.0,
@@ -448,6 +477,8 @@ impl Context {
             cursor: Cursor::Default,
             host_commands: Vec::new(),
             uploads: Vec::new(),
+            rect_uploads: Vec::new(),
+            gpu_copies: Vec::new(),
             removed_images: Vec::new(),
             ime_area: None,
             next_image: 1,
@@ -2110,6 +2141,72 @@ impl Context {
         self.repaint = true;
     }
 
+    /// Updates a dirty sub-rectangle of a streaming BGRA8 texture in-place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_image_bgra_rect(
+        &mut self,
+        id: ImageId,
+        full_w: u32,
+        full_h: u32,
+        x: u32,
+        y: u32,
+        rw: u32,
+        rh: u32,
+        bgra_subrect: Vec<u8>,
+    ) {
+        let bytes = rw as u64 * rh as u64 * 4;
+        if full_w == 0 || full_h == 0 || bytes == 0 || bgra_subrect.len() as u64 != bytes {
+            return;
+        }
+        self.rect_uploads.push(ImageRectUpload {
+            id,
+            full_w,
+            full_h,
+            x,
+            y,
+            rw,
+            rh,
+            data: bgra_subrect,
+            bgra: true,
+        });
+        self.repaint = true;
+    }
+
+    /// Schedules a GPU-to-GPU copy from an external `wgpu::Texture` into `id`.
+    pub fn update_image_from_texture(
+        &mut self,
+        id: ImageId,
+        width: u32,
+        height: u32,
+        texture: wgpu::Texture,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.gpu_copies.push(GpuTextureCopy {
+            id,
+            w: width,
+            h: height,
+            src: texture,
+        });
+        self.repaint = true;
+    }
+
+    /// Returns the active `wgpu::Backend` once graphics initialization completes.
+    pub fn gpu_backend(&self) -> Option<wgpu::Backend> {
+        self.gpu_backend
+    }
+
+    /// Returns the active `wgpu::Device` when graphics is initialized.
+    pub fn wgpu_device(&self) -> Option<&wgpu::Device> {
+        self.wgpu_device.as_ref()
+    }
+
+    /// Returns the active `wgpu::Queue` when graphics is initialized.
+    pub fn wgpu_queue(&self) -> Option<&wgpu::Queue> {
+        self.wgpu_queue.as_ref()
+    }
+
     /// Updates an image in-place from RGBA8 pixel bytes without regenerating mipmaps.
     pub fn update_image_rgba(&mut self, id: ImageId, width: u32, height: u32, rgba: Vec<u8>) {
         let bytes = width as u64 * height as u64 * 4;
@@ -2162,6 +2259,11 @@ impl Context {
     /// Toggles maximizing/restoring the host window.
     pub fn toggle_maximize_window(&mut self) {
         self.host_commands.push(HostCommand::ToggleMaximizeWindow);
+    }
+
+    /// Toggles borderless fullscreen state of the host window.
+    pub fn toggle_fullscreen_window(&mut self) {
+        self.host_commands.push(HostCommand::ToggleFullscreenWindow);
     }
 
     /// Closes the host window.

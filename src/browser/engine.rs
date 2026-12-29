@@ -1,5 +1,5 @@
 use crate::browser::ipc::{EngineCommand, EngineEvent, SessionId};
-use crate::platform::shm::{FrameSnapshot, SharedFrameReader};
+use crate::platform::shm::{FrameSnapshot, FrameUpdate, SharedFrameReader};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -37,45 +37,83 @@ pub struct GeckoRuntimePaths {
 
 /// Locate the compiled Gecko runtime executable and minimal XRE application.ini.
 pub fn discover_gecko_runtime(profile_dir: &Path) -> Result<GeckoRuntimePaths, EngineError> {
-    let exe_name = if cfg!(target_os = "windows") {
+    let primary_name = if cfg!(target_os = "windows") {
+        "aether-browser.exe"
+    } else {
+        "aether-browser"
+    };
+    let legacy_name = if cfg!(target_os = "windows") {
         "firefox.exe"
     } else {
         "firefox"
     };
+    let xul_name = if cfg!(target_os = "windows") {
+        "xul.dll"
+    } else if cfg!(target_os = "macos") {
+        "XUL"
+    } else {
+        "libxul.so"
+    };
 
-    let exe_side_gecko = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("gecko").join(exe_name)));
-    let exe_side_ini = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("gecko-app/application.ini")));
+    let current_exe = std::env::current_exe().ok();
+    let self_unified = current_exe.as_ref().and_then(|p| {
+        let dir = p.parent()?;
+        (dir.join(xul_name).is_file() && p.is_file()).then(|| p.clone())
+    });
 
-    let candidates: [Option<PathBuf>; 4] = if cfg!(debug_assertions) {
+    let exe_dir = current_exe
+        .as_ref()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let exe_side_aether = exe_dir.as_ref().map(|d| d.join("gecko").join(primary_name));
+    let exe_side_legacy = exe_dir.as_ref().map(|d| d.join("gecko").join(legacy_name));
+    let exe_side_ini = exe_dir
+        .as_ref()
+        .map(|d| d.join("gecko-app/application.ini"));
+    let parent_side_ini = exe_dir
+        .as_ref()
+        .and_then(|d| d.parent().map(|p| p.join("gecko-app/application.ini")));
+
+    let obj_aether = PathBuf::from("engine/obj-gecko/dist/bin").join(primary_name);
+    let obj_legacy = PathBuf::from("engine/obj-gecko/dist/bin").join(legacy_name);
+    let rt_aether = PathBuf::from("engine/runtime").join(primary_name);
+    let rt_legacy = PathBuf::from("engine/runtime").join(legacy_name);
+
+    let candidates: [Option<PathBuf>; 8] = if cfg!(debug_assertions) {
         [
+            self_unified,
             std::env::var_os("AETHER_GECKO_BIN").map(PathBuf::from),
-            Some(PathBuf::from("engine/obj-gecko/dist/bin").join(exe_name)),
-            Some(PathBuf::from("engine/runtime").join(exe_name)),
-            exe_side_gecko,
+            Some(obj_aether),
+            Some(obj_legacy),
+            Some(rt_aether),
+            Some(rt_legacy),
+            exe_side_aether,
+            exe_side_legacy,
         ]
     } else {
         [
-            exe_side_gecko,
+            self_unified,
+            exe_side_aether,
+            exe_side_legacy,
             std::env::var_os("AETHER_GECKO_BIN").map(PathBuf::from),
-            Some(PathBuf::from("engine/runtime").join(exe_name)),
-            Some(PathBuf::from("engine/obj-gecko/dist/bin").join(exe_name)),
+            Some(rt_aether),
+            Some(rt_legacy),
+            Some(obj_aether),
+            Some(obj_legacy),
         ]
     };
 
-    let app_ini_candidates: [Option<PathBuf>; 3] = if cfg!(debug_assertions) {
+    let app_ini_candidates: [Option<PathBuf>; 4] = if cfg!(debug_assertions) {
         [
             std::env::var_os("AETHER_GECKO_APP_INI").map(PathBuf::from),
             Some(PathBuf::from("engine/gecko/app/application.ini")),
             exe_side_ini,
+            parent_side_ini,
         ]
     } else {
         [
-            exe_side_ini,
             std::env::var_os("AETHER_GECKO_APP_INI").map(PathBuf::from),
+            exe_side_ini,
+            parent_side_ini,
             Some(PathBuf::from("engine/gecko/app/application.ini")),
         ]
     };
@@ -191,9 +229,18 @@ impl GeckoEngineHost {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn spawn(
         paths: &GeckoRuntimePaths,
         event_tx: mpsc::UnboundedSender<EngineEvent>,
+    ) -> Result<Self, EngineError> {
+        Self::spawn_with_hw(paths, event_tx, false)
+    }
+
+    pub fn spawn_with_hw(
+        paths: &GeckoRuntimePaths,
+        event_tx: mpsc::UnboundedSender<EngineEvent>,
+        hw_webrender: bool,
     ) -> Result<Self, EngineError> {
         std::fs::create_dir_all(&paths.profile_dir)?;
 
@@ -215,6 +262,8 @@ impl GeckoEngineHost {
             .arg(&profile_arg)
             .env("MOZ_HEADLESS", "1")
             .env("AETHER_GECKO_IPC", "1")
+            .env("AETHER_GECKO_AUMID", "AetherProject.AetherBrowser")
+            .env("AETHER_GECKO_HW_WR", if hw_webrender { "1" } else { "0" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -279,10 +328,28 @@ impl GeckoEngineHost {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn poll_frame(&self, session_id: &str) -> Option<FrameSnapshot> {
         let mut map = self.readers.lock().ok()?;
         let reader = map.get_mut(session_id)?;
         reader.read_if_updated()
+    }
+
+    pub fn poll_frame_update(
+        &self,
+        session_id: &str,
+        scratch: &mut Vec<u8>,
+    ) -> Option<FrameUpdate> {
+        let mut map = self.readers.lock().ok()?;
+        let reader = map.get_mut(session_id)?;
+        reader.read_update_into(scratch)
+    }
+
+    #[allow(dead_code)]
+    pub fn session_event_name(&self, session_id: &str) -> Option<String> {
+        let map = self.readers.lock().ok()?;
+        map.get(session_id)
+            .and_then(|r| r.event_name().map(str::to_owned))
     }
 
     pub fn readers_handle(&self) -> Arc<Mutex<HashMap<SessionId, SharedFrameReader>>> {
@@ -299,7 +366,7 @@ impl GeckoEngineHost {
         let _ = self.send(EngineCommand::Shutdown);
         self.stdin_tx = None;
         if let Some(mut child) = self.child.take() {
-            for _ in 0..6 {
+            for _ in 0..20 {
                 if let Ok(Some(_)) = child.try_wait() {
                     self.status = EngineStatus::Stopped;
                     return;
@@ -504,6 +571,7 @@ mod tests {
             is_extension_popup: false,
             extension_id: None,
             dark_mode: true,
+            adopted_browser_id: None,
         })?;
 
         let mut loaded = false;
@@ -621,5 +689,1777 @@ mod tests {
         assert_eq!(host.status(), &EngineStatus::Stopped);
         let _ = std::fs::remove_dir_all(&profile_dir);
         Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn gecko_dxgi_renders_real_dom_and_verifies_gpu_pixels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rust_glass::wgpu;
+        use windows::Win32::Foundation::{
+            CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+        };
+        use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE,
+        };
+
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-dxgi-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        let Ok(adapter) = rt.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return Ok(());
+        };
+        let Ok((device, queue)) =
+            rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return Ok(());
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let html = concat!(
+            "<!doctype html><html><head><meta charset='utf-8'><title>DXGI_INIT</title>",
+            "<style>html,body{margin:0;padding:0;background:rgb(18,75,195);}</style>",
+            "</head><body>",
+            "<button id='b' style='position:fixed;left:10px;top:10px;width:180px;height:60px;' ",
+            "onclick='document.documentElement.style.background=\"rgb(45,170,85)\";document.body.style.background=\"rgb(45,170,85)\";document.title=\"DXGI_CLICKED\";'>Go</button>",
+            "</body></html>"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut sock = stream;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn_with_hw(&paths, tx, true)?;
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::Ready { .. }) => break,
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break,
+            }
+        }
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "dxgi-it".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+
+        let mut loaded = false;
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title })
+                    if session_id == "dxgi-it" && title == "DXGI_INIT" =>
+                {
+                    loaded = true;
+                }
+                Ok(EngineEvent::LoadingChanged {
+                    session_id,
+                    is_loading: false,
+                }) if session_id == "dxgi-it" && loaded => break,
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(loaded, "Initial document failed to load in DXGI mode");
+
+        let read_gpu_pixel =
+            |meta: &crate::platform::shm::DxgiFrameMetadata, px: u32, py: u32| -> Option<[u8; 4]> {
+                let slot = meta.active_slot & 1;
+                // SAFETY: Local test opening Gecko's shared DXGI texture & fence into wgpu DX12.
+                unsafe {
+                    let proc_h = OpenProcess(PROCESS_DUP_HANDLE, false, meta.gecko_pid).ok()?;
+                    let mut dup_tex = HANDLE::default();
+                    let mut dup_fence = HANDLE::default();
+                    let ok_t = DuplicateHandle(
+                        proc_h,
+                        HANDLE(meta.tex_handles[slot] as usize as *mut _),
+                        GetCurrentProcess(),
+                        &mut dup_tex,
+                        0,
+                        false,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                    .is_ok();
+                    let ok_f = DuplicateHandle(
+                        proc_h,
+                        HANDLE(meta.fence_handle as usize as *mut _),
+                        GetCurrentProcess(),
+                        &mut dup_fence,
+                        0,
+                        false,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                    .is_ok();
+                    let _ = CloseHandle(proc_h);
+                    if !ok_t || !ok_f {
+                        if !dup_tex.is_invalid() {
+                            let _ = CloseHandle(dup_tex);
+                        }
+                        if !dup_fence.is_invalid() {
+                            let _ = CloseHandle(dup_fence);
+                        }
+                        return None;
+                    }
+                    let hal_dev = device.as_hal::<wgpu::hal::api::Dx12>()?;
+                    let mut res: Option<ID3D12Resource> = None;
+                    let mut fence: Option<ID3D12Fence> = None;
+                    let _ = hal_dev.raw_device().OpenSharedHandle(dup_tex, &mut res);
+                    let _ = hal_dev.raw_device().OpenSharedHandle(dup_fence, &mut fence);
+                    let _ = CloseHandle(dup_tex);
+                    let _ = CloseHandle(dup_fence);
+                    let res = res?;
+                    let fence = fence?;
+                    hal_dev.raw_queue().Wait(&fence, meta.fence_value).ok()?;
+                    let size = wgpu::Extent3d {
+                        width: meta.width,
+                        height: meta.height,
+                        depth_or_array_layers: 1,
+                    };
+                    let hal_tex = wgpu::hal::dx12::Device::texture_from_raw(
+                        res,
+                        wgpu::TextureFormat::Bgra8Unorm,
+                        wgpu::TextureDimension::D2,
+                        size,
+                        1,
+                        1,
+                    );
+                    let tex = device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
+                        hal_tex,
+                        &wgpu::TextureDescriptor {
+                            label: Some("dxgi-readback-src"),
+                            size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Bgra8Unorm,
+                            usage: wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                        },
+                        wgpu::TextureUses::COPY_SRC,
+                    );
+                    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("dxgi-readback-buf"),
+                        size: 256,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    });
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    enc.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: px, y: py, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &staging,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(256),
+                                rows_per_image: Some(1),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    queue.submit([enc.finish()]);
+                    let slice = staging.slice(0..4);
+                    let (stx, srx) = std::sync::mpsc::channel();
+                    slice.map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = stx.send(r);
+                    });
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                    srx.recv().ok()?.ok()?;
+                    let mapped = slice.get_mapped_range().ok()?;
+                    let pixel = [mapped[0], mapped[1], mapped[2], mapped[3]];
+                    drop(mapped);
+                    staging.unmap();
+                    Some(pixel)
+                }
+            };
+
+        let mut scratch = Vec::new();
+        let mut got_blue = false;
+        let frame_deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < frame_deadline {
+            while rx.try_recv().is_ok() {}
+            if let Some(crate::platform::shm::FrameUpdate::Dxgi(meta)) =
+                host.poll_frame_update("dxgi-it", &mut scratch)
+                && meta.width == 800
+                && meta.height == 600
+                && let Some(px) = read_gpu_pixel(&meta, 400, 300)
+                && px == [195, 75, 18, 255]
+            {
+                got_blue = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            got_blue,
+            "DXGI GPU texture did not contain expected blue pixel [195,75,18,255]"
+        );
+
+        std::thread::sleep(Duration::from_millis(150));
+        host.send(EngineCommand::MouseMove {
+            session_id: "dxgi-it".to_owned(),
+            x: 60.0,
+            y: 35.0,
+            modifiers: 0,
+        })?;
+        host.send(EngineCommand::MouseButton {
+            session_id: "dxgi-it".to_owned(),
+            x: 60.0,
+            y: 35.0,
+            button: MouseButtonKind::Left,
+            action: ButtonAction::Down,
+            modifiers: 0,
+        })?;
+        host.send(EngineCommand::MouseButton {
+            session_id: "dxgi-it".to_owned(),
+            x: 60.0,
+            y: 35.0,
+            button: MouseButtonKind::Left,
+            action: ButtonAction::Up,
+            modifiers: 0,
+        })?;
+
+        let mut clicked = false;
+        let click_deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < click_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title })
+                    if session_id == "dxgi-it" && title == "DXGI_CLICKED" =>
+                {
+                    clicked = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(clicked, "Gecko DXGI mode failed to handle mouse click");
+
+        let mut got_green = false;
+        let green_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < green_deadline {
+            if let Some(crate::platform::shm::FrameUpdate::Dxgi(meta)) =
+                host.poll_frame_update("dxgi-it", &mut scratch)
+                && let Some(px) = read_gpu_pixel(&meta, 400, 300)
+                && px == [85, 170, 45, 255]
+            {
+                got_green = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            got_green,
+            "DXGI GPU texture did not contain expected green pixel [85,170,45,255]"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn run_perf_bench(use_hw: bool) -> Result<(), Box<dyn std::error::Error>> {
+        use rust_glass::wgpu;
+
+        let tag = if use_hw { "DXGI" } else { "SWGL" };
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-perf-{tag}-{}", uuid::Uuid::new_v4()));
+        let paths = discover_gecko_runtime(&profile_dir)?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let html = r#"<!doctype html><html><head><meta charset='utf-8'><title>BENCH_READY</title>
+<style>
+  html, body { margin: 0; padding: 0; background: linear-gradient(135deg,#0f172a,#1e293b); color: #eee; font-family: sans-serif; overflow: hidden; }
+  #board { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; padding: 10px; }
+  .card { padding: 8px; border-radius: 10px; background: rgba(59,130,246,0.22); border: 1px solid rgba(255,255,255,0.18); box-shadow: 0 4px 14px rgba(0,0,0,0.35); backdrop-filter: blur(12px); will-change: transform; }
+  .card.active { background: rgba(16,185,129,0.45); transform: translate3d(4px, -2px, 0) scale(1.03); }
+</style></head><body>
+<div id='board'></div>
+<canvas id='c' width='1280' height='360'></canvas>
+<script>
+(function() {
+  const tJs0 = performance.now();
+  let acc = 0;
+  for (let i = 1; i <= 5000000; i++) {
+    acc = (acc + ((i * 2654435761) >>> 0)) % 1000000007;
+  }
+  const jsMs = performance.now() - tJs0;
+
+  const board = document.getElementById('board');
+  const tDom0 = performance.now();
+  let layoutSum = 0;
+  for (let iter = 0; iter < 150; iter++) {
+    board.textContent = '';
+    const frag = document.createDocumentFragment();
+    for (let j = 0; j < 80; j++) {
+      const d = document.createElement('div');
+      d.className = (j + iter) % 3 === 0 ? 'card active' : 'card';
+      d.textContent = 'Item ' + iter + ':' + j;
+      frag.appendChild(d);
+    }
+    board.appendChild(frag);
+    layoutSum += board.lastElementChild.getBoundingClientRect().height;
+    const cards = board.children;
+    for (let j = 0; j < cards.length; j += 2) {
+      cards[j].classList.toggle('active');
+    }
+    layoutSum += board.firstElementChild.getBoundingClientRect().width;
+  }
+  const domMs = performance.now() - tDom0;
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let frames = 0;
+  const tRaf0 = performance.now();
+  function step(now) {
+    frames++;
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, 1280, 360);
+    for (let k = 0; k < 60; k++) {
+      const x = ((frames * 7 + k * 31) % 1200);
+      const y = ((frames * 3 + k * 19) % 300);
+      ctx.fillStyle = k % 2 ? '#3b82f6' : '#10b981';
+      ctx.fillRect(x, y, 56, 32);
+    }
+    const cards = board.children;
+    for (let j = 0; j < cards.length; j += 8) {
+      cards[j].style.transform = `translate3d(${(frames + j) % 12}px, ${(frames % 6)}px, 0)`;
+    }
+    if (now - tRaf0 < 1200) {
+      requestAnimationFrame(step);
+    } else {
+      const rafMs = now - tRaf0;
+      const fps = (frames * 1000 / rafMs).toFixed(1);
+      document.title = `DONE|js=${jsMs.toFixed(1)}|dom=${domMs.toFixed(1)}|rafFrames=${frames}|rafFps=${fps}|chk=${acc % 97}|${Math.round(layoutSum)}`;
+    }
+  }
+  requestAnimationFrame(step);
+})();
+</script></body></html>"#;
+
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut sock = stream;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let gpu_ctx = if use_hw {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::DX12,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            let rt = tokio::runtime::Builder::new_current_thread().build()?;
+            let adapter = rt.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))?;
+            let (device, queue) =
+                rt.block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+            Some((device, queue))
+        } else {
+            None
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn_with_hw(&paths, tx, use_hw)?;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::Ready { .. }) => break,
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => break,
+            }
+        }
+
+        let mut int_prefs = std::collections::BTreeMap::new();
+        int_prefs.insert("layout.frame_rate".to_owned(), -1);
+        host.send(EngineCommand::ApplyPrefs {
+            cookie_behavior: 5,
+            https_only: false,
+            do_not_track: true,
+            download_dir: profile_dir.to_string_lossy().into_owned(),
+            use_download_dir: true,
+            dark_theme: true,
+            int_prefs,
+            bool_prefs: Default::default(),
+        })?;
+
+        let sid = format!("bench-{tag}");
+        host.send(EngineCommand::CreateSession {
+            session_id: sid.clone(),
+            width: 1920,
+            height: 1080,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+
+        let mut result_title = String::new();
+        let mut dxgi_frames = 0u64;
+        let mut shm_full_frames = 0u64;
+        let mut shm_dirty_frames = 0u64;
+        let mut scratch = Vec::new();
+        let mut poll_total = Duration::ZERO;
+        let mut waiter: Option<crate::platform::shm::FrameEventWaiter> = None;
+        let mut dst_tex: Option<wgpu::Texture> = None;
+        let mut cached_meta: Option<(
+            u32,
+            [Option<wgpu::Texture>; 2],
+            Option<windows::Win32::Graphics::Direct3D12::ID3D12Fence>,
+        )> = None;
+
+        let start = Instant::now();
+        let bench_deadline = start + Duration::from_secs(20);
+        while Instant::now() < bench_deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::TitleChanged { session_id, title } = ev
+                    && session_id == sid
+                    && title.starts_with("DONE|")
+                {
+                    result_title = title;
+                }
+            }
+            if waiter.is_none()
+                && let Some(ev_name) = host.session_event_name(&sid)
+            {
+                waiter = crate::platform::shm::FrameEventWaiter::open(&ev_name);
+            }
+            let t0 = Instant::now();
+            if let Some(upd) = host.poll_frame_update(&sid, &mut scratch) {
+                match upd {
+                    crate::platform::shm::FrameUpdate::Dxgi(meta) => {
+                        dxgi_frames += 1;
+                        if let Some((ref device, ref queue)) = gpu_ctx {
+                            let slot = meta.active_slot & 1;
+                            let need_reopen =
+                                cached_meta.as_ref().is_none_or(|c| c.0 != meta.generation);
+                            if need_reopen {
+                                use windows::Win32::Foundation::{
+                                    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+                                };
+                                use windows::Win32::Graphics::Direct3D12::{
+                                    ID3D12Fence, ID3D12Resource,
+                                };
+                                use windows::Win32::System::Threading::{
+                                    GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE,
+                                };
+                                // SAFETY: Opening Gecko's shared DXGI handles in local test.
+                                unsafe {
+                                    if let Ok(proc_h) =
+                                        OpenProcess(PROCESS_DUP_HANDLE, false, meta.gecko_pid)
+                                    {
+                                        let mut slots = [None, None];
+                                        for (i, slot_ref) in slots.iter_mut().enumerate() {
+                                            let mut dup = HANDLE::default();
+                                            if DuplicateHandle(
+                                                proc_h,
+                                                HANDLE(meta.tex_handles[i] as usize as *mut _),
+                                                GetCurrentProcess(),
+                                                &mut dup,
+                                                0,
+                                                false,
+                                                DUPLICATE_SAME_ACCESS,
+                                            )
+                                            .is_ok()
+                                            {
+                                                if let Some(hal_dev) =
+                                                    device.as_hal::<wgpu::hal::api::Dx12>()
+                                                {
+                                                    let mut res: Option<ID3D12Resource> = None;
+                                                    if hal_dev
+                                                        .raw_device()
+                                                        .OpenSharedHandle(dup, &mut res)
+                                                        .is_ok()
+                                                        && let Some(r) = res
+                                                    {
+                                                        let size = wgpu::Extent3d {
+                                                            width: meta.width,
+                                                            height: meta.height,
+                                                            depth_or_array_layers: 1,
+                                                        };
+                                                        let hal_tex = wgpu::hal::dx12::Device::texture_from_raw(
+                                                            r,
+                                                            wgpu::TextureFormat::Bgra8Unorm,
+                                                            wgpu::TextureDimension::D2,
+                                                            size,
+                                                            1,
+                                                            1,
+                                                        );
+                                                        let desc = wgpu::TextureDescriptor {
+                                                            label: Some("bench-dxgi"),
+                                                            size,
+                                                            mip_level_count: 1,
+                                                            sample_count: 1,
+                                                            dimension: wgpu::TextureDimension::D2,
+                                                            format: wgpu::TextureFormat::Bgra8Unorm,
+                                                            usage: wgpu::TextureUsages::COPY_SRC,
+                                                            view_formats: &[],
+                                                        };
+                                                        *slot_ref = Some(
+                                                            device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
+                                                                hal_tex,
+                                                                &desc,
+                                                                wgpu::TextureUses::COPY_SRC,
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                                let _ = CloseHandle(dup);
+                                            }
+                                        }
+                                        let mut fence_out: Option<ID3D12Fence> = None;
+                                        let mut dup_f = HANDLE::default();
+                                        if DuplicateHandle(
+                                            proc_h,
+                                            HANDLE(meta.fence_handle as usize as *mut _),
+                                            GetCurrentProcess(),
+                                            &mut dup_f,
+                                            0,
+                                            false,
+                                            DUPLICATE_SAME_ACCESS,
+                                        )
+                                        .is_ok()
+                                        {
+                                            if let Some(hal_dev) =
+                                                device.as_hal::<wgpu::hal::api::Dx12>()
+                                            {
+                                                let _ = hal_dev
+                                                    .raw_device()
+                                                    .OpenSharedHandle(dup_f, &mut fence_out);
+                                            }
+                                            let _ = CloseHandle(dup_f);
+                                        }
+                                        let _ = CloseHandle(proc_h);
+                                        cached_meta = Some((meta.generation, slots, fence_out));
+                                    }
+                                }
+                                dst_tex = Some(device.create_texture(&wgpu::TextureDescriptor {
+                                    label: Some("bench-dst"),
+                                    size: wgpu::Extent3d {
+                                        width: meta.width,
+                                        height: meta.height,
+                                        depth_or_array_layers: 1,
+                                    },
+                                    mip_level_count: 1,
+                                    sample_count: 1,
+                                    dimension: wgpu::TextureDimension::D2,
+                                    format: wgpu::TextureFormat::Bgra8Unorm,
+                                    usage: wgpu::TextureUsages::COPY_DST
+                                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                                    view_formats: &[],
+                                }));
+                            }
+                            if let Some(ref c) = cached_meta
+                                && let Some(ref src) = c.1[slot]
+                                && let Some(ref fence) = c.2
+                                && let Some(ref dst) = dst_tex
+                            {
+                                // SAFETY: GPU queue wait + GPU blit.
+                                unsafe {
+                                    if let Some(hal_dev) = device.as_hal::<wgpu::hal::api::Dx12>() {
+                                        let _ = hal_dev.raw_queue().Wait(fence, meta.fence_value);
+                                    }
+                                }
+                                let mut enc = device.create_command_encoder(&Default::default());
+                                enc.copy_texture_to_texture(
+                                    src.as_image_copy(),
+                                    dst.as_image_copy(),
+                                    wgpu::Extent3d {
+                                        width: meta.width,
+                                        height: meta.height,
+                                        depth_or_array_layers: 1,
+                                    },
+                                );
+                                queue.submit([enc.finish()]);
+                            }
+                        }
+                    }
+                    crate::platform::shm::FrameUpdate::ShmFull { .. } => {
+                        shm_full_frames += 1;
+                    }
+                    crate::platform::shm::FrameUpdate::ShmDirty { .. } => {
+                        shm_dirty_frames += 1;
+                    }
+                }
+            }
+            poll_total += t0.elapsed();
+            if !result_title.is_empty() {
+                break;
+            }
+            if let Some(ref w) = waiter {
+                w.wait(4);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        if let Some((ref device, _)) = gpu_ctx {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+
+        let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "PERF_{tag}: {result_title} | dxgi={dxgi_frames} | shm_full={shm_full_frames} | shm_dirty={shm_dirty_frames} | wall_ms={wall_ms:.1} | poll_copy_ms={:.2}",
+            poll_total.as_secs_f64() * 1000.0
+        );
+        assert!(
+            !result_title.is_empty(),
+            "Benchmark {tag} did not finish within timeout"
+        );
+        if use_hw {
+            assert!(dxgi_frames > 0, "Expected DXGI GPU frames in {tag} mode");
+        }
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_anti_adblock_spoofs_detectors_and_surrogates() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::browser::AdblockEngine;
+
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-spoof-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+
+        let main_html = concat!(
+            "<!doctype html><html><head><meta charset='utf-8'><title>INIT</title></head>",
+            "<body><div id='modal' class='adblock-modal'>ADBLOCK MODAL</div><script>",
+            "(async function(){",
+            "var canRun=(window.canRunAds===true && window.isAdBlockActive===false)?1:0;",
+            "var babDet=0,babNot=0;",
+            "try{var b=new window.BlockAdBlock({checkOnLoad:true});b.onDetected(function(){babDet=1;}).onNotDetected(function(){babNot=1;});}catch(e){}",
+            "var fabDet=0,fabNot=0;",
+            "try{window.fuckAdBlock.onDetected(function(){fabDet=1;}).onNotDetected(function(){fabNot=1;});}catch(e){}",
+            "var scriptOk=await new Promise(function(res){var s=document.createElement('script');s.src='https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js';s.onload=function(){res(1);};s.onerror=function(){res(0);};document.head.appendChild(s);});",
+            "var adsLoaded=(window.adsbygoogle&&window.adsbygoogle.loaded===true)?1:0;",
+            "var fetchOk=0;try{var r=await fetch('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js');fetchOk=(r&&r.ok&&r.status===200)?1:0;}catch(e){}",
+            "var xhrOk=await new Promise(function(res){try{var x=new XMLHttpRequest();x.open('GET','https://doubleclick.net/ads.js');x.onload=function(){res(x.status===200?1:0);};x.onerror=function(){res(0);};x.send();}catch(e){res(0);}});",
+            "await new Promise(function(r){setTimeout(r,80);});",
+            "var modalHidden=(getComputedStyle(document.getElementById('modal')).display==='none')?1:0;",
+            "var babOk=(babDet===0&&babNot===1)?'ok':'fail('+babDet+','+babNot+')';",
+            "var fabOk=(fabDet===0&&fabNot===1)?'ok':'fail('+fabDet+','+fabNot+')';",
+            "document.title='SPOOF_RES|canRun='+canRun+'|bab='+babOk+'|fab='+fabOk+'|script='+scriptOk+'|ads='+adsLoaded+'|fetch='+fetchOk+'|xhr='+xhrOk+'|modal='+modalHidden;",
+            "})();",
+            "</script></body></html>"
+        );
+        let paused_html = concat!(
+            "<!doctype html><html><head><meta charset='utf-8'><title>PAUSED_INIT</title></head>",
+            "<body><div id='modal' class='adblock-modal'>ADBLOCK MODAL</div>",
+            "<script src='/ads.js'></script>",
+            "<script>",
+            "var hasBab=(typeof window.BlockAdBlock!=='undefined')?1:0;",
+            "var realHit=(window.__AETHER_REAL_ADS===true)?1:0;",
+            "var modalVis=(getComputedStyle(document.getElementById('modal')).display!=='none')?1:0;",
+            "document.title='PAUSED_RES|hasBab='+hasBab+'|realHit='+realHit+'|modalVis='+modalVis;",
+            "</script></body></html>"
+        );
+        let ads_js = "window.__AETHER_REAL_ADS=true;";
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(12) {
+                let mut sock = stream;
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (ctype, body) = if first_line.contains("GET /ads.js") {
+                    ("application/javascript; charset=utf-8", ads_js)
+                } else if first_line.contains("GET /paused") {
+                    ("text/html; charset=utf-8", paused_html)
+                } else {
+                    ("text/html; charset=utf-8", main_html)
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::Ready { .. }) => {
+                    ready = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(ready, "Gecko failed to emit Ready event");
+
+        let engine =
+            AdblockEngine::from_bundled_and_custom(&["127.0.0.1##.adblock-modal".to_owned()], &[]);
+        let compiled = engine.export_for_gecko(&[]);
+        host.send(EngineCommand::SetAdblockRules {
+            enabled: true,
+            spoof_enabled: true,
+            block_domains: compiled.block_domains.clone(),
+            allow_domains: compiled.allow_domains.clone(),
+            site_allow_domains: compiled.site_allow_domains.clone(),
+            url_substrings: compiled.url_substrings.clone(),
+            redirect_rules: compiled.redirect_rules.clone(),
+            scriptlet_rules: compiled.scriptlet_rules.clone(),
+            cosmetic_rules: compiled.cosmetic_rules.clone(),
+        })?;
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "spoof-1".to_owned(),
+            width: 640,
+            height: 480,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: false,
+            adopted_browser_id: None,
+        })?;
+
+        let mut spoof_title = String::new();
+        let mut blocked_events = 0usize;
+        let check_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < check_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::AdBlocked { .. }) => {
+                    blocked_events += 1;
+                }
+                Ok(EngineEvent::TitleChanged { session_id, title })
+                    if session_id == "spoof-1" && title.starts_with("SPOOF_RES|") =>
+                {
+                    spoof_title = title;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            spoof_title, "SPOOF_RES|canRun=1|bab=ok|fab=ok|script=1|ads=1|fetch=1|xhr=1|modal=1",
+            "Anti-adblock spoofing assertions failed in live Gecko; blocked_events={blocked_events}"
+        );
+        assert!(
+            blocked_events > 0,
+            "Expected AdBlocked telemetry for surrogate-handled script request"
+        );
+
+        // Verify pausing 127.0.0.1 cleanly disables both blocking and spoofing for that site.
+        let paused_compiled = engine.export_for_gecko(&["127.0.0.1".to_owned()]);
+        host.send(EngineCommand::SetAdblockRules {
+            enabled: true,
+            spoof_enabled: true,
+            block_domains: paused_compiled.block_domains,
+            allow_domains: paused_compiled.allow_domains,
+            site_allow_domains: paused_compiled.site_allow_domains,
+            url_substrings: paused_compiled.url_substrings,
+            redirect_rules: paused_compiled.redirect_rules,
+            scriptlet_rules: paused_compiled.scriptlet_rules,
+            cosmetic_rules: paused_compiled.cosmetic_rules,
+        })?;
+        host.send(EngineCommand::Navigate {
+            session_id: "spoof-1".to_owned(),
+            url: format!("http://127.0.0.1:{port}/paused"),
+        })?;
+
+        let mut paused_title = String::new();
+        let paused_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < paused_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title })
+                    if session_id == "spoof-1" && title.starts_with("PAUSED_RES|") =>
+                {
+                    paused_title = title;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            paused_title, "PAUSED_RES|hasBab=0|realHit=1|modalVis=1",
+            "Per-site pause did not restore unspoofed behavior cleanly"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_find_redirects_hover_and_devtools() -> Result<(), Box<dyn std::error::Error>> {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-ux-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+
+        let main_html = concat!(
+            "<!doctype html><html><head><meta charset='utf-8'><title>UX_MAIN</title>",
+            "<style>body{margin:0;font-family:sans-serif;}</style></head><body>",
+            "<a id='lnk' href='/target' style='position:fixed;left:0;top:0;width:240px;height:80px;display:block;'>Hover Link</a>",
+            "<button id='btn' onclick='window.open(\"/pop\", \"_blank\")' style='position:fixed;left:0;top:90px;width:240px;height:80px;'>Open Popup</button>",
+            "<p style='margin-top:200px;'>alpha needle beta needle gamma</p>",
+            "</body></html>"
+        );
+        let pop_html =
+            "<!doctype html><html><head><title>POPUP_OK</title></head><body>Popped!</body></html>";
+        let target_html =
+            "<!doctype html><html><head><title>TARGET_OK</title></head><body>Target!</body></html>";
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(12) {
+                let mut sock = stream;
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("GET /pop") {
+                    pop_html
+                } else if first_line.contains("GET /target") {
+                    target_html
+                } else {
+                    main_html
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::Ready { .. }) => {
+                    ready = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(ready, "Gecko failed Ready");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "ux-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+
+        let mut loaded = false;
+        let load_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < load_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title })
+                    if session_id == "ux-1" && title == "UX_MAIN" =>
+                {
+                    loaded = true;
+                }
+                Ok(EngineEvent::LoadingChanged {
+                    session_id,
+                    is_loading: false,
+                }) if session_id == "ux-1" && loaded => break,
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(loaded, "Failed to load main test page");
+
+        // 1. Hover over <a href='/target'> and check HoverUrlChanged.
+        std::thread::sleep(Duration::from_millis(120));
+        host.send(EngineCommand::MouseMove {
+            session_id: "ux-1".to_owned(),
+            x: 80.0,
+            y: 40.0,
+            modifiers: 0,
+        })?;
+        let mut hovered_url = String::new();
+        let hover_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < hover_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::HoverUrlChanged { session_id, url })
+                    if session_id == "ux-1" && url.ends_with("/target") =>
+                {
+                    hovered_url = url;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            hovered_url.ends_with("/target"),
+            "Expected hover preview URL ending in /target, got '{hovered_url}'"
+        );
+
+        // 2. Click <button onclick='window.open("/pop", "_blank")'> and verify tab adoption.
+        host.send(EngineCommand::MouseMove {
+            session_id: "ux-1".to_owned(),
+            x: 80.0,
+            y: 120.0,
+            modifiers: 0,
+        })?;
+        host.send(EngineCommand::MouseButton {
+            session_id: "ux-1".to_owned(),
+            button: MouseButtonKind::Left,
+            action: ButtonAction::Down,
+            x: 80.0,
+            y: 120.0,
+            modifiers: 0,
+        })?;
+        host.send(EngineCommand::MouseButton {
+            session_id: "ux-1".to_owned(),
+            button: MouseButtonKind::Left,
+            action: ButtonAction::Up,
+            x: 80.0,
+            y: 120.0,
+            modifiers: 0,
+        })?;
+
+        let mut pending_id = String::new();
+        let pop_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < pop_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::OpenTabRequested {
+                    pending_browser_id, ..
+                }) => {
+                    pending_id = pending_browser_id;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !pending_id.is_empty(),
+            "Button window.open('/pop') failed to emit OpenTabRequested"
+        );
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "ux-pop".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: None,
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: Some(pending_id),
+        })?;
+        let mut pop_title_ok = false;
+        let adop_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < adop_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title })
+                    if session_id == "ux-pop" && title == "POPUP_OK" =>
+                {
+                    pop_title_ok = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(pop_title_ok, "Adopted popup tab did not render POPUP_OK");
+
+        // 3. FindInPage ('needle') on ux-1.
+        host.send(EngineCommand::FindInPage {
+            session_id: "ux-1".to_owned(),
+            query: "needle".to_owned(),
+            find_next: false,
+            backwards: false,
+            case_sensitive: false,
+        })?;
+        let mut find_total = 0i32;
+        let mut find_found = false;
+        let find_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < find_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::FindResult {
+                    session_id,
+                    total,
+                    found,
+                    ..
+                }) if session_id == "ux-1" && found && total >= 2 => {
+                    find_total = total;
+                    find_found = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            find_found && find_total == 2,
+            "FindInPage expected 2 matches for 'needle', got found={find_found} total={find_total}"
+        );
+
+        // 4. OpenDevTools session cleanly and verify DevTools toolbox renders.
+        host.send(EngineCommand::OpenDevTools {
+            target_session_id: "ux-1".to_owned(),
+            devtools_session_id: "ux-dev".to_owned(),
+            tool_id: "inspector".to_owned(),
+            inspect_element: false,
+            width: 800,
+            height: 300,
+            dark_mode: true,
+        })?;
+        let mut dev_created = false;
+        let mut dev_loaded = false;
+        let mut dev_frame_ready = false;
+        let mut dev_title = String::new();
+        let dev_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < dev_deadline {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    EngineEvent::SessionCreated { session_id, .. } if session_id == "ux-dev" => {
+                        dev_created = true;
+                    }
+                    EngineEvent::TitleChanged { session_id, title } if session_id == "ux-dev" => {
+                        dev_title = title;
+                    }
+                    EngineEvent::LoadingChanged {
+                        session_id,
+                        is_loading: false,
+                    } if session_id == "ux-dev" => {
+                        dev_loaded = true;
+                    }
+                    EngineEvent::LoadError {
+                        session_id,
+                        url,
+                        message,
+                    } if session_id == "ux-dev" => {
+                        panic!("Unexpected DevTools LoadError ({url}): {message}");
+                    }
+                    EngineEvent::EngineError { message } => {
+                        panic!("Unexpected DevTools error: {message}");
+                    }
+                    _ => {}
+                }
+            }
+            if dev_created && let Some(snap) = host.poll_frame("ux-dev") {
+                let non_uniform = !snap.bgra_pixels.is_empty()
+                    && snap
+                        .bgra_pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|px| px != &snap.bgra_pixels[0..4]);
+                if non_uniform {
+                    dev_frame_ready = true;
+                }
+            }
+            if dev_created && dev_loaded && dev_frame_ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            dev_created
+                && dev_loaded
+                && dev_frame_ready
+                && !dev_title.to_ascii_lowercase().contains("problem loading")
+                && !dev_title.to_ascii_lowercase().contains("not found")
+                && !dev_title.to_ascii_lowercase().contains("error"),
+            "DevTools toolbox session failed (created={dev_created}, loaded={dev_loaded}, frame={dev_frame_ready}, title='{dev_title}')"
+        );
+
+        // Verify DevTools required preferences such as `devtools.toolbox.zoomValue` are registered cleanly.
+        host.send(EngineCommand::ListGeckoPrefs {
+            filter: "devtools.toolbox.zoomValue".to_owned(),
+        })?;
+        let mut saw_zoom_pref = false;
+        let pref_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < pref_deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::GeckoPrefsList { prefs } = ev {
+                    saw_zoom_pref = prefs
+                        .iter()
+                        .any(|p| p.name == "devtools.toolbox.zoomValue" && p.value_json == "1");
+                }
+            }
+            if saw_zoom_pref {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_zoom_pref,
+            "devtools.toolbox.zoomValue must be registered so ToolboxHostManager::setMinWidthWithZoom never throws 0x8000ffff"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_css_animations_hover_and_wheel_work() -> Result<(), Box<dyn std::error::Error>> {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-css-anim-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let html = concat!(
+            "<!doctype html><html><head><meta charset='utf-8'><title>CSS_CHECK</title><style>",
+            "@keyframes pulse { 0% { background: rgb(255,0,0); } 50% { background: rgb(0,255,0); } 100% { background: rgb(255,0,0); } }",
+            "#anim { position:fixed;left:0;top:0;width:120px;height:120px;animation:pulse 0.25s linear infinite; }",
+            "#hov { position:fixed;left:140px;top:0;width:140px;height:140px;background:rgb(10,20,30);transition:background-color 0.05s linear; }",
+            "#hov:hover { background:rgb(250,210,10); }",
+            "body { height: 4000px; margin:0; }",
+            "</style></head><body>",
+            "<div id='anim'></div><div id='hov'></div>",
+            "<script>",
+            "window.__scrollEvents = 0; window.__mm = 'none'; window.__ov = 0;",
+            "window.addEventListener('wheel', () => { window.__scrollEvents++; });",
+            "window.addEventListener('mousemove', (e) => { const el = document.elementFromPoint(e.clientX, e.clientY); window.__mm = `${Math.round(e.clientX)},${Math.round(e.clientY)}:${e.target?.id || e.target?.tagName}/${el?.id}`; });",
+            "document.getElementById('hov').addEventListener('mouseenter', () => { window.__ov++; });",
+            "const rm = window.matchMedia('(prefers-reduced-motion: no-preference)').matches;",
+            "const hv = window.matchMedia('(hover: hover)').matches;",
+            "const pf = window.matchMedia('(pointer: fine)').matches;",
+            "const check = () => { const hb = getComputedStyle(document.getElementById('hov')).backgroundColor; ",
+            "document.title = `RM=${rm}|HV=${hv}|PF=${pf}|SY=${Math.round(window.scrollY)}|W=${window.__scrollEvents}|MM=${window.__mm}|OV=${window.__ov}|H=${hb}`; };",
+            "setInterval(check, 50); check();",
+            "</script></body></html>"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut sock = stream;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // Use CPU SHM frames in test so we can directly inspect animated pixel bytes.
+        let mut host = GeckoEngineHost::spawn_with_hw(&paths, tx, false)?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "css-1".to_owned(),
+            width: 600,
+            height: 400,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        host.send(EngineCommand::SetActive {
+            session_id: "css-1".to_owned(),
+            active: true,
+        })?;
+
+        let mut latest_title = String::new();
+        let mut css_loaded = false;
+        let load_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < load_deadline {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    EngineEvent::TitleChanged { session_id, title } if session_id == "css-1" => {
+                        latest_title = title;
+                    }
+                    EngineEvent::LoadingChanged {
+                        session_id,
+                        is_loading: false,
+                    } if session_id == "css-1" && latest_title.starts_with("RM=") => {
+                        css_loaded = true;
+                    }
+                    _ => {}
+                }
+            }
+            if css_loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            css_loaded
+                && latest_title.contains("RM=true")
+                && latest_title.contains("HV=true")
+                && latest_title.contains("PF=true"),
+            "Expected media queries RM=true|HV=true|PF=true (loaded={css_loaded}), got '{latest_title}'"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Verify @keyframes CSS animation produces changing composited pixels in #anim (left:0..120, top:0..120).
+        let mut distinct_anim_colors = Vec::<[u8; 3]>::new();
+        let anim_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < anim_deadline {
+            if let Some(snap) = host.poll_frame("css-1") {
+                let idx = (40usize * snap.width as usize + 40usize) * 4;
+                if idx + 3 < snap.bgra_pixels.len() {
+                    let bgr = [
+                        snap.bgra_pixels[idx],
+                        snap.bgra_pixels[idx + 1],
+                        snap.bgra_pixels[idx + 2],
+                    ];
+                    if !distinct_anim_colors.contains(&bgr) {
+                        distinct_anim_colors.push(bgr);
+                    }
+                    if distinct_anim_colors.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            distinct_anim_colors.len() >= 2,
+            "Expected @keyframes CSS animation frames to animate #anim pixels, saw {distinct_anim_colors:?}"
+        );
+
+        // Move mouse onto #hov (x=200, y=50) and verify CSS :hover transition applies.
+        host.send(EngineCommand::MouseMove {
+            session_id: "css-1".to_owned(),
+            x: 200.0,
+            y: 50.0,
+            modifiers: 0,
+        })?;
+        let mut hover_applied = false;
+        let hover_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < hover_deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::TitleChanged { session_id, title } = ev
+                    && session_id == "css-1"
+                {
+                    if !title.contains("H=rgb(10, 20, 30)") {
+                        hover_applied = true;
+                    }
+                    latest_title = title;
+                }
+            }
+            if hover_applied {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            hover_applied,
+            "Expected #hov:hover background transition after MouseMove, got '{latest_title}'"
+        );
+
+        // Now dispatch vertical wheel scroll at the hovered cursor position.
+        host.send(EngineCommand::MouseWheel {
+            session_id: "css-1".to_owned(),
+            x: 200.0,
+            y: 50.0,
+            delta_x: 0.0,
+            delta_y: -180.0,
+            modifiers: 0,
+        })?;
+
+        let mut hovered_and_scrolled = false;
+        let check_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < check_deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::TitleChanged { session_id, title } = ev
+                    && session_id == "css-1"
+                {
+                    latest_title = title;
+                }
+            }
+            let sy_ok = latest_title
+                .split('|')
+                .find_map(|p| p.strip_prefix("SY="))
+                .and_then(|v| v.parse::<i32>().ok())
+                .is_some_and(|sy| sy > 0);
+            if sy_ok {
+                hovered_and_scrolled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            hovered_and_scrolled,
+            "Expected wheel scroll to update SY, got '{latest_title}'"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_devtools_connects_cleanly_without_frame_style_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-dt-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let html = concat!(
+            "<!doctype html><html><head><meta charset='utf-8'><title>DT_TARGET</title></head>",
+            "<body><main id='app'><h1>Inspect Me</h1></main>",
+            "<script>window.__aetherProbe = () => ({ wd: navigator.webdriver, fetchStr: String(window.fetch) });</script>",
+            "</body></html>"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut sock = stream;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::Ready { .. }) => {
+                    ready = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "dt-page".to_owned(),
+            width: 900,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+
+        let mut page_loaded = false;
+        let load_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < load_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title })
+                    if session_id == "dt-page" && title == "DT_TARGET" =>
+                {
+                    page_loaded = true;
+                }
+                Ok(EngineEvent::LoadingChanged {
+                    session_id,
+                    is_loading: false,
+                }) if session_id == "dt-page" && page_loaded => break,
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(page_loaded, "Target page failed to load");
+
+        host.send(EngineCommand::OpenDevTools {
+            devtools_session_id: "dt-ui".to_owned(),
+            target_session_id: "dt-page".to_owned(),
+            width: 900,
+            height: 420,
+            tool_id: "inspector".to_owned(),
+            inspect_element: false,
+            dark_mode: true,
+        })?;
+
+        let mut dt_ready = false;
+        let mut dt_errors = Vec::new();
+        let dt_deadline = Instant::now() + Duration::from_secs(18);
+        while Instant::now() < dt_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::EngineError { message }) => {
+                    dt_errors.push(message);
+                }
+                Ok(EngineEvent::LoadingChanged {
+                    session_id,
+                    is_loading: false,
+                }) if session_id == "dt-ui" => {
+                    dt_ready = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                Err(_) => break,
+            }
+        }
+        // Drain briefly to ensure no delayed DevTools errors arrive right after mount.
+        let settle = Instant::now() + Duration::from_millis(450);
+        while Instant::now() < settle {
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::EngineError { message } = ev {
+                    dt_errors.push(message);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            dt_errors.is_empty(),
+            "DevTools emitted console/target errors: {dt_errors:?}"
+        );
+        assert!(dt_ready, "DevTools failed to finish loading active panel");
+
+        // Switch DevTools panels (Console + Netmonitor) and verify zero errors occur.
+        host.send(EngineCommand::OpenDevTools {
+            devtools_session_id: "dt-ui".to_owned(),
+            target_session_id: "dt-page".to_owned(),
+            width: 900,
+            height: 420,
+            tool_id: "webconsole".to_owned(),
+            inspect_element: false,
+            dark_mode: true,
+        })?;
+        let switch_settle = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < switch_settle {
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::EngineError { message } = ev {
+                    dt_errors.push(message);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            dt_errors.is_empty(),
+            "DevTools tool switch emitted errors: {dt_errors:?}"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_reels_scroll_snap_and_youtube_antibot_intact() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-reels-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let app_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("engine/gecko/app");
+        let child_js = std::fs::read_to_string(app_dir.join("content/AetherAdblockChild.sys.mjs"))?;
+        let host_js = std::fs::read_to_string(app_dir.join("content/host.js"))?;
+        assert!(
+            child_js.contains("SKIP_JS_PATCH_HOSTS") && child_js.contains("\"youtube.com\""),
+            "AetherAdblockChild must exempt youtube.com from window.fetch/XHR monkey-patching"
+        );
+        assert!(
+            host_js.contains("youtubei.googleapis.com")
+                && host_js.contains("jnn-pa.googleapis.com"),
+            "host.js adblockObserver must exempt YouTube BotGuard and player endpoints"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let html = concat!(
+            "<!doctype html><html><head><meta charset='utf-8'><title>REELS_BOOT</title>",
+            "<style>",
+            "html, body { margin:0; padding:0; overflow:hidden; background:#111; color:#fff; }",
+            "#feed { width:100vw; height:400px; overflow-y:scroll; scroll-snap-type:y mandatory; scroll-behavior:smooth; }",
+            ".reel { height:400px; scroll-snap-align:start; display:flex; align-items:center; justify-content:center; font-size:28px; }",
+            "</style></head><body>",
+            "<div id='feed'><div class='reel'>R1</div><div class='reel'>R2</div><div class='reel'>R3</div></div>",
+            "<script>",
+            "const feed = document.getElementById('feed');",
+            "const supScrollTimeline = CSS.supports('animation-timeline: scroll()');",
+            "const supColorMix = CSS.supports('color: color-mix(in oklch, red, blue)');",
+            "const supAspect = CSS.supports('container-type: inline-size');",
+            "const wd = navigator.webdriver === true;",
+            "function report() {",
+            "  document.title = `CSS=${supScrollTimeline&&supColorMix&&supAspect}|WD=${wd}|SY=${Math.round(feed.scrollTop)}`;",
+            "}",
+            "feed.addEventListener('scroll', report, { passive: true });",
+            "requestAnimationFrame(report);",
+            "</script></body></html>"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(3) {
+                let mut sock = stream;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+
+        let ready_deadline = Instant::now() + Duration::from_secs(25);
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            match rx.try_recv() {
+                Ok(EngineEvent::Ready { .. }) => {
+                    ready = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "reels-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+
+        let mut latest_title = String::new();
+        let mut init_ok = false;
+        let load_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < load_deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::TitleChanged { session_id, title } = ev
+                    && session_id == "reels-1"
+                    && title.starts_with("CSS=")
+                {
+                    latest_title = title;
+                    init_ok = true;
+                }
+            }
+            if init_ok {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            latest_title.starts_with("CSS=true|WD=false|"),
+            "Expected modern CSS + webdriver=false, got '{latest_title}'"
+        );
+
+        // Wheel inside the scroll-snap container and verify Gecko APZ smoothly scrolls it.
+        host.send(EngineCommand::MouseWheel {
+            session_id: "reels-1".to_owned(),
+            x: 300.0,
+            y: 200.0,
+            delta_x: 0.0,
+            delta_y: -120.0,
+            modifiers: 0,
+        })?;
+
+        let mut sy_values = Vec::new();
+        let scroll_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < scroll_deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::TitleChanged { session_id, title } = ev
+                    && session_id == "reels-1"
+                    && let Some(sy) = title
+                        .split('|')
+                        .find_map(|p| p.strip_prefix("SY="))
+                        .and_then(|v| v.parse::<i32>().ok())
+                {
+                    latest_title = title;
+                    if sy > 0 && sy_values.last().copied() != Some(sy) {
+                        sy_values.push(sy);
+                    }
+                }
+            }
+            if sy_values.last().copied().unwrap_or(0) >= 350 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            sy_values.iter().any(|&v| v > 0),
+            "Expected scroll-snap Reels feed wheel to scroll smoothly (>0), saw {sy_values:?} (last='{latest_title}')"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "local performance benchmark"]
+    fn gecko_perf_baseline_bench() -> Result<(), Box<dyn std::error::Error>> {
+        run_perf_bench(false)
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "local hardware DXGI benchmark and GPU verification"]
+    fn gecko_dxgi_perf_bench() -> Result<(), Box<dyn std::error::Error>> {
+        run_perf_bench(true)
     }
 }

@@ -7,10 +7,13 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
 $cargoText = Get-Content -Raw -Encoding UTF8 (Join-Path $RepoRoot "Cargo.toml")
-if ($cargoText -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+if ($cargoText -match '(?m)^display_version\s*=\s*"([^"]+)"') {
+    $Version = $Matches[1]
+} elseif ($cargoText -match '(?m)^version\s*=\s*"([^"]+)"') {
+    $Version = $Matches[1]
+} else {
     throw "Could not parse version from Cargo.toml"
 }
-$Version = $Matches[1]
 
 if (-not $SkipCargoBuild) {
     cargo build --release --offline --bins

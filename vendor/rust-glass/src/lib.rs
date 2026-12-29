@@ -68,6 +68,8 @@ pub use paint::{ImageId, Painter};
 pub use platform::{ButtonOrder, Idiom, Platform};
 pub use theme::{Surface, Theme, Typography};
 pub use ui::{Ui, Widget};
+/// The underlying GPU graphics API crate used by rust-glass.
+pub use wgpu;
 /// The windowing library rust-glass runs on, for [`App::window_created`].
 pub use winit;
 

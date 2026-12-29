@@ -6,6 +6,8 @@ pub struct BookmarkRecord {
     pub title: String,
     pub url: String,
     pub folder: String,
+    #[serde(default)]
+    pub container_id: u32,
     pub created_at: i64,
 }
 
@@ -16,6 +18,8 @@ pub struct HistoryEntry {
     pub title: String,
     pub visited_at: i64,
     pub visit_count: i64,
+    #[serde(default)]
+    pub container_id: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +70,8 @@ pub struct WebPanelRecord {
     pub url: String,
     pub position: i64,
     pub isolated_context: bool,
+    #[serde(default)]
+    pub container_id: u32,
     pub created_at: i64,
 }
 

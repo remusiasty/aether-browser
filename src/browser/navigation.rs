@@ -28,6 +28,7 @@ pub struct OmniboxSuggestion {
     pub subtitle: String,
     pub target_input: String,
     pub inline_completion: Option<String>,
+    pub container_id: Option<u32>,
 }
 
 const POPULAR_DOMAINS: &[(&str, &str)] = &[
@@ -110,6 +111,7 @@ pub fn build_omnibox_suggestions_with_aliases(
                 subtitle: bm.url.clone(),
                 target_input: bm.url.clone(),
                 inline_completion: None,
+                container_id: Some(bm.container_id),
             });
         }
         if search_index_active {
@@ -125,6 +127,7 @@ pub fn build_omnibox_suggestions_with_aliases(
                         subtitle: h.url.clone(),
                         target_input: h.url.clone(),
                         inline_completion: None,
+                        container_id: None,
                     });
                 }
             }
@@ -139,6 +142,7 @@ pub fn build_omnibox_suggestions_with_aliases(
             subtitle: resolved.clone(),
             target_input: resolved,
             inline_completion: None,
+            container_id: None,
         });
     } else {
         let resolved_direct =
@@ -170,6 +174,7 @@ pub fn build_omnibox_suggestions_with_aliases(
                 trimmed.to_owned()
             },
             inline_completion: None,
+            container_id: None,
         });
     }
 
@@ -192,6 +197,7 @@ pub fn build_omnibox_suggestions_with_aliases(
                     },
                     target_input: comp.clone(),
                     inline_completion: Some(comp),
+                    container_id: None,
                 });
                 if out.len() >= 3 {
                     break;
@@ -211,6 +217,7 @@ pub fn build_omnibox_suggestions_with_aliases(
                     subtitle: bm.url.clone(),
                     target_input: bm.url.clone(),
                     inline_completion: host_completion(&q, &bm.url),
+                    container_id: Some(bm.container_id),
                 });
             }
             if out.len() >= 6 {
@@ -236,6 +243,7 @@ pub fn build_omnibox_suggestions_with_aliases(
                         subtitle: h.url.clone(),
                         target_input: h.url.clone(),
                         inline_completion: host_completion(&q, &h.url),
+                        container_id: None,
                     });
                 }
                 if out.len() >= 6 {
@@ -258,6 +266,7 @@ pub fn build_omnibox_suggestions_with_aliases(
                         subtitle: url.clone(),
                         target_input: url,
                         inline_completion: completion,
+                        container_id: None,
                     });
                 }
                 if out.len() >= 7 {

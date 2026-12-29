@@ -96,29 +96,31 @@ impl Database {
         title: &str,
         url: &str,
         folder: &str,
+        container_id: u32,
     ) -> Result<BookmarkRecord, StorageError> {
         let now = unix_timestamp_secs();
         self.with_conn(|conn| {
             conn.execute(
                 r#"
-                INSERT INTO bookmarks (title, url, folder, created_at)
-                VALUES (?1, ?2, ?3, ?4)
-                ON CONFLICT(url) DO UPDATE SET
+                INSERT INTO bookmarks (title, url, folder, container_id, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(url, container_id) DO UPDATE SET
                     title = excluded.title,
                     folder = excluded.folder
                 "#,
-                params![title, url, folder, now],
+                params![title, url, folder, container_id, now],
             )?;
             let record = conn.query_row(
-                "SELECT id, title, url, folder, created_at FROM bookmarks WHERE url = ?1",
-                params![url],
+                "SELECT id, title, url, folder, container_id, created_at FROM bookmarks WHERE url = ?1 AND container_id = ?2",
+                params![url, container_id],
                 |row| {
                     Ok(BookmarkRecord {
                         id: row.get(0)?,
                         title: row.get(1)?,
                         url: row.get(2)?,
                         folder: row.get(3)?,
-                        created_at: row.get(4)?,
+                        container_id: row.get(4)?,
+                        created_at: row.get(5)?,
                     })
                 },
             )?;
@@ -126,9 +128,12 @@ impl Database {
         })
     }
 
-    pub fn remove_bookmark_by_url(&self, url: &str) -> Result<(), StorageError> {
+    pub fn remove_bookmark_by_url(&self, url: &str, container_id: u32) -> Result<(), StorageError> {
         self.with_conn(|conn| {
-            conn.execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
+            conn.execute(
+                "DELETE FROM bookmarks WHERE url = ?1 AND container_id = ?2",
+                params![url, container_id],
+            )?;
             Ok(())
         })
     }
@@ -136,7 +141,7 @@ impl Database {
     pub fn list_bookmarks(&self) -> Result<Vec<BookmarkRecord>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, title, url, folder, created_at FROM bookmarks ORDER BY created_at DESC, id DESC",
+                "SELECT id, title, url, folder, container_id, created_at FROM bookmarks ORDER BY created_at DESC, id DESC",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok(BookmarkRecord {
@@ -144,14 +149,20 @@ impl Database {
                     title: row.get(1)?,
                     url: row.get(2)?,
                     folder: row.get(3)?,
-                    created_at: row.get(4)?,
+                    container_id: row.get(4)?,
+                    created_at: row.get(5)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
     }
 
-    pub fn record_history_visit(&self, url: &str, title: &str) -> Result<(), StorageError> {
+    pub fn record_history_visit(
+        &self,
+        url: &str,
+        title: &str,
+        container_id: u32,
+    ) -> Result<(), StorageError> {
         if url.is_empty()
             || url == "about:blank"
             || url.starts_with("aether://")
@@ -163,37 +174,47 @@ impl Database {
         self.with_conn(|conn| {
             conn.execute(
                 r#"
-                INSERT INTO history (url, title, visited_at, visit_count)
-                VALUES (?1, ?2, ?3, 1)
-                ON CONFLICT(url) DO UPDATE SET
+                INSERT INTO history (url, title, visited_at, visit_count, container_id)
+                VALUES (?1, ?2, ?3, 1, ?4)
+                ON CONFLICT(url, container_id) DO UPDATE SET
                     title = CASE WHEN length(excluded.title) > 0 THEN excluded.title ELSE history.title END,
                     visited_at = excluded.visited_at,
                     visit_count = history.visit_count + 1
                 "#,
-                params![url, title, now],
+                params![url, title, now, container_id],
             )?;
             Ok(())
         })
     }
 
+    #[allow(dead_code)]
     pub fn list_top_visited_history(
         &self,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, StorageError> {
+        self.list_top_visited_history_for_container(0, limit)
+    }
+
+    pub fn list_top_visited_history_for_container(
+        &self,
+        container_id: u32,
         limit: usize,
     ) -> Result<Vec<HistoryEntry>, StorageError> {
         let fetch_limit = (limit.saturating_mul(8)).max(48);
         let raw_rows = self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, url, title, visited_at, visit_count FROM history
-                 WHERE url NOT LIKE 'aether://%' AND url NOT LIKE 'about:%'
-                 ORDER BY visit_count DESC, visited_at DESC LIMIT ?1",
+                "SELECT id, url, title, visited_at, visit_count, container_id FROM history
+                 WHERE container_id = ?1 AND url NOT LIKE 'aether://%' AND url NOT LIKE 'about:%'
+                 ORDER BY visit_count DESC, visited_at DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![fetch_limit as i64], |row| {
+            let rows = stmt.query_map(params![container_id, fetch_limit as i64], |row| {
                 Ok(HistoryEntry {
                     id: row.get(0)?,
                     url: row.get(1)?,
                     title: row.get(2)?,
                     visited_at: row.get(3)?,
                     visit_count: row.get(4)?,
+                    container_id: row.get(5)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -279,18 +300,29 @@ impl Database {
         })
     }
 
+    #[allow(dead_code)]
     pub fn list_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StorageError> {
+        self.list_history_for_container(0, limit)
+    }
+
+    pub fn list_history_for_container(
+        &self,
+        container_id: u32,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, url, title, visited_at, visit_count FROM history ORDER BY visited_at DESC LIMIT ?1",
+                "SELECT id, url, title, visited_at, visit_count, container_id FROM history
+                 WHERE container_id = ?1 ORDER BY visited_at DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![limit as i64], |row| {
+            let rows = stmt.query_map(params![container_id, limit as i64], |row| {
                 Ok(HistoryEntry {
                     id: row.get(0)?,
                     url: row.get(1)?,
                     title: row.get(2)?,
                     visited_at: row.get(3)?,
                     visit_count: row.get(4)?,
+                    container_id: row.get(5)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -419,13 +451,14 @@ impl Database {
         self.with_conn(|conn| {
             conn.execute(
                 r#"
-                INSERT INTO web_panels (id, name, url, position, isolated_context, created_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                INSERT INTO web_panels (id, name, url, position, isolated_context, container_id, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     url = excluded.url,
                     position = excluded.position,
-                    isolated_context = excluded.isolated_context
+                    isolated_context = excluded.isolated_context,
+                    container_id = excluded.container_id
                 "#,
                 params![
                     panel.id,
@@ -433,6 +466,7 @@ impl Database {
                     panel.url,
                     panel.position,
                     panel.isolated_context as i64,
+                    panel.container_id,
                     panel.created_at
                 ],
             )?;
@@ -450,7 +484,7 @@ impl Database {
     pub fn list_web_panels(&self) -> Result<Vec<WebPanelRecord>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, url, position, isolated_context, created_at FROM web_panels ORDER BY position ASC, created_at ASC",
+                "SELECT id, name, url, position, isolated_context, container_id, created_at FROM web_panels ORDER BY position ASC, created_at ASC",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok(WebPanelRecord {
@@ -459,7 +493,8 @@ impl Database {
                     url: row.get(2)?,
                     position: row.get(3)?,
                     isolated_context: row.get::<_, i64>(4)? != 0,
-                    created_at: row.get(5)?,
+                    container_id: row.get(5)?,
+                    created_at: row.get(6)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -630,13 +665,13 @@ mod tests {
         let loaded = db.load_config()?;
         assert_eq!(loaded, cfg);
 
-        db.upsert_bookmark("Mozilla", "https://www.mozilla.org/", "Tech")?;
+        db.upsert_bookmark("Mozilla", "https://www.mozilla.org/", "Tech", 0)?;
         assert_eq!(db.list_bookmarks()?.len(), 1);
-        db.remove_bookmark_by_url("https://www.mozilla.org/")?;
+        db.remove_bookmark_by_url("https://www.mozilla.org/", 0)?;
         assert!(db.list_bookmarks()?.is_empty());
 
-        db.record_history_visit("https://example.org/", "Example Domain")?;
-        db.record_history_visit("https://example.org/", "Example Domain")?;
+        db.record_history_visit("https://example.org/", "Example Domain", 0)?;
+        db.record_history_visit("https://example.org/", "Example Domain", 0)?;
         let history = db.list_history(10)?;
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].visit_count, 2);
@@ -647,10 +682,13 @@ mod tests {
             url: "https://doc.rust-lang.org/".to_owned(),
             position: 0,
             isolated_context: true,
+            container_id: 2,
             created_at: 100,
         };
         db.upsert_web_panel(&panel)?;
-        assert_eq!(db.list_web_panels()?.len(), 1);
+        let loaded_panels = db.list_web_panels()?;
+        assert_eq!(loaded_panels.len(), 1);
+        assert_eq!(loaded_panels[0].container_id, 2);
 
         let groups = vec![TabGroupRecord {
             id: "grp-1".to_owned(),
@@ -711,10 +749,18 @@ mod tests {
     {
         let db = Database::open_in_memory()?;
 
-        db.record_history_visit("https://www.youtube.com/?themeRefresh=1", "YouTube Refresh")?;
-        db.record_history_visit("https://www.youtube.com/", "YouTube")?;
-        db.record_history_visit("https://youtube.com/watch?v=dQw4w9WgXcQ", "YouTube Video")?;
-        db.record_history_visit("https://github.com/rust-lang/rust", "Rust Repo")?;
+        db.record_history_visit(
+            "https://www.youtube.com/?themeRefresh=1",
+            "YouTube Refresh",
+            0,
+        )?;
+        db.record_history_visit("https://www.youtube.com/", "YouTube", 0)?;
+        db.record_history_visit(
+            "https://youtube.com/watch?v=dQw4w9WgXcQ",
+            "YouTube Video",
+            0,
+        )?;
+        db.record_history_visit("https://github.com/rust-lang/rust", "Rust Repo", 0)?;
 
         let top = db.list_top_visited_history(8)?;
         assert_eq!(top.len(), 2);
@@ -732,6 +778,48 @@ mod tests {
         db.reset_all_for_first_run()?;
         assert!(db.list_site_favicons()?.is_empty());
         assert!(db.list_top_visited_history(8)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn isolates_history_top_visited_and_bookmarks_per_container() -> Result<(), StorageError> {
+        let db = Database::open_in_memory()?;
+
+        db.record_history_visit("https://personal.example/", "Personal", 0)?;
+        db.record_history_visit("https://work-docs.example/", "Work Docs", 2)?;
+
+        let c0 = db.list_history_for_container(0, 20)?;
+        let c2 = db.list_history_for_container(2, 20)?;
+        let c3 = db.list_history_for_container(3, 20)?;
+        assert_eq!(c0.len(), 1);
+        assert_eq!(c0[0].url, "https://personal.example/");
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].url, "https://work-docs.example/");
+        assert!(c3.is_empty());
+
+        let top0 = db.list_top_visited_history_for_container(0, 8)?;
+        let top2 = db.list_top_visited_history_for_container(2, 8)?;
+        assert_eq!(top0.len(), 1);
+        assert_eq!(top0[0].url, "https://personal.example/");
+        assert_eq!(top2.len(), 1);
+        assert_eq!(top2[0].url, "https://work-docs.example/");
+
+        db.upsert_bookmark("Work Repo", "https://github.com/org/repo", "Bookmarks", 2)?;
+        db.upsert_bookmark(
+            "Everyday Repo",
+            "https://github.com/org/repo",
+            "Bookmarks",
+            0,
+        )?;
+        let bms = db.list_bookmarks()?;
+        assert_eq!(bms.len(), 2);
+        assert!(bms.iter().any(|b| b.container_id == 2));
+        assert!(bms.iter().any(|b| b.container_id == 0));
+        db.remove_bookmark_by_url("https://github.com/org/repo", 2)?;
+        let bms_after = db.list_bookmarks()?;
+        assert_eq!(bms_after.len(), 1);
+        assert_eq!(bms_after[0].container_id, 0);
+
         Ok(())
     }
 }

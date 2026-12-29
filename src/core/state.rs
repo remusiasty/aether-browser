@@ -40,6 +40,27 @@ pub struct PageContextMenuState {
     pub anchor_pos: (f32, f32),
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct FindBarState {
+    pub open: bool,
+    pub query: String,
+    pub case_sensitive: bool,
+    pub current: u32,
+    pub total: i32,
+    pub found: bool,
+    pub focus_requested: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DevToolsPaneState {
+    pub open: bool,
+    pub target_session_id: String,
+    pub devtools_session_id: String,
+    pub tool_id: String,
+    pub dock_right: bool,
+    pub split_ratio: f32,
+}
+
 /// Central application state owned strictly by Rust.
 pub struct AppState {
     pub profile: BrowserProfile,
@@ -60,6 +81,9 @@ pub struct AppState {
     pub pending_prompts: Vec<PendingPermissionPrompt>,
     pub blocked_ads_count: u64,
     pub recent_blocked_hosts: Vec<String>,
+    pub hover_url: String,
+    pub find_bar: FindBarState,
+    pub devtools: Option<DevToolsPaneState>,
     pub extensions: Vec<ExtensionInfo>,
     pub extension_error: Option<String>,
     pub active_extension_popup: Option<ActiveExtensionPopup>,
@@ -108,11 +132,29 @@ impl AppState {
         self.active_tab().map(|t| t.url.as_str())
     }
 
+    pub fn active_container_id(&self) -> u32 {
+        if let Some(panel) = self.active_web_panel() {
+            return panel.record.container_id;
+        }
+        if let Some(tab) = self.active_tab() {
+            return tab.container_id;
+        }
+        self.config
+            .workspaces
+            .iter()
+            .find(|w| w.id == self.config.active_workspace_id)
+            .map(|w| w.container_id)
+            .unwrap_or(0)
+    }
+
     pub fn is_active_url_bookmarked(&self) -> bool {
         let Some(url) = self.active_url() else {
             return false;
         };
-        self.bookmarks.iter().any(|b| b.url == url)
+        let cid = self.active_container_id();
+        self.bookmarks
+            .iter()
+            .any(|b| b.url == url && b.container_id == cid)
     }
 
     pub fn active_origin(&self) -> Option<String> {
@@ -132,5 +174,26 @@ impl AppState {
         } else {
             Some(format!("{scheme}://{authority}"))
         }
+    }
+
+    pub fn active_host(&self) -> Option<String> {
+        let origin = self.active_origin()?;
+        let after_scheme = origin.split_once("://")?.1;
+        let host = if let Some(rest) = after_scheme.strip_prefix('[') {
+            rest.split(']').next().unwrap_or(rest)
+        } else {
+            after_scheme.split(':').next().unwrap_or(after_scheme)
+        };
+        (!host.is_empty()).then(|| host.to_owned())
+    }
+
+    pub fn is_active_site_adblock_paused(&self) -> bool {
+        let Some(host) = self.active_host() else {
+            return false;
+        };
+        crate::browser::adblock::host_in_exceptions(
+            &host,
+            &self.config.privacy.adblock_site_exceptions,
+        )
     }
 }

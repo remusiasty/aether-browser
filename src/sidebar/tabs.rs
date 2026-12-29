@@ -203,7 +203,8 @@ pub fn group_tabs_via_drop(
     None
 }
 
-/// Close a tab, push non-private tabs onto the restore stack, and return the next active index.
+/// Close a tab, push non-private tabs onto the restore stack, and return the next active index
+/// (defaulting to the most recently used tab in the same workspace when closing the active tab).
 pub fn close_tab(
     tabs: &mut Vec<Tab>,
     closed_stack: &mut Vec<ClosedTabSnapshot>,
@@ -220,6 +221,18 @@ pub fn close_tab(
     }
     let next_active = if tabs.is_empty() {
         0
+    } else if idx == active_index {
+        tabs.iter()
+            .enumerate()
+            .filter(|(_, t)| t.workspace_id == removed.workspace_id)
+            .max_by_key(|(_, t)| t.last_active_at)
+            .or_else(|| {
+                tabs.iter()
+                    .enumerate()
+                    .max_by_key(|(_, t)| t.last_active_at)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
     } else if active_index >= tabs.len() {
         tabs.len() - 1
     } else if idx < active_index {
@@ -242,7 +255,14 @@ mod tests {
 
     #[test]
     fn maintains_pinned_invariant_and_restores_closed_tabs() {
-        let mut tabs = vec![mk_tab("a", false), mk_tab("b", false), mk_tab("c", false)];
+        let now = std::time::Instant::now();
+        let mut a = mk_tab("a", false);
+        let mut b = mk_tab("b", false);
+        let mut c = mk_tab("c", false);
+        c.last_active_at = now - std::time::Duration::from_secs(30);
+        a.last_active_at = now - std::time::Duration::from_secs(10);
+        b.last_active_at = now;
+        let mut tabs = vec![a, b, c];
         let new_idx = toggle_pin_tab(&mut tabs, "c");
         assert_eq!(new_idx, Some(0));
         assert_eq!(tabs[0].id, "c");
@@ -296,6 +316,26 @@ mod tests {
         // Unpinned tab cannot drop into pinned zone, nor pinned tab into unpinned zone.
         assert!(!reorder_tab(&mut tabs, 2, 0));
         assert!(!reorder_tab(&mut tabs, 0, 2));
+    }
+
+    #[test]
+    fn closing_active_tab_selects_most_recently_used_tab_in_workspace() -> Result<(), &'static str>
+    {
+        let now = std::time::Instant::now();
+        let mut a = mk_tab("a", false);
+        a.last_active_at = now - std::time::Duration::from_secs(30);
+        let mut b = mk_tab("b", false);
+        b.last_active_at = now - std::time::Duration::from_secs(5);
+        let mut c = mk_tab("c", false);
+        c.last_active_at = now;
+        let mut d = mk_tab("d", false);
+        d.last_active_at = now - std::time::Duration::from_secs(20);
+        let mut tabs = vec![a, b, c, d];
+        let mut closed = Vec::new();
+        // Active is 'c' (idx 2); closing 'c' must jump back to 'b' (idx 1, most recently used), not neighbor 'd'.
+        let (_, next_active) = close_tab(&mut tabs, &mut closed, 2, "c").ok_or("closes c")?;
+        assert_eq!(tabs[next_active].id, "b");
+        Ok(())
     }
 
     #[test]

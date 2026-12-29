@@ -257,6 +257,8 @@ pub fn thumb_rect(ctx: &Context, center: Vec2, f: &ThumbFrame) -> Rect {
 /// Glass of a droplet: solid knob at rest, clear lens when lifted. `k` is the
 /// scale of the control.
 pub fn thumb_glass(ctx: &Context, rect: Rect, f: &ThumbFrame, knob: Color, k: f32) -> Glass {
+    let flat_mode = ctx.theme.reduce_transparency
+        || (ctx.theme.regular.refraction <= 0.05 && ctx.theme.lens.refraction <= 0.05);
     let mut lens = ctx.theme.lens.scaled(k);
     // Less clear glass: a light veil and a calmer bend.
     let veil = ctx.theme.tint_amount() * 0.75;
@@ -268,30 +270,41 @@ pub fn thumb_glass(ctx: &Context, rect: Rect, f: &ThumbFrame, knob: Color, k: f3
     rest.refraction = 0.0;
     rest.outer_refraction = 0.0;
     rest.dispersion = 0.0;
-    rest.blur = 9.0;
+    rest.blur = if flat_mode { 0.0 } else { 9.0 };
     rest.inner_glow = 0.0;
     rest.inner_shadow = 0.0;
     rest.dark_edge = 0.0;
     rest.edge_sides = 0.0;
-    rest.rim = 1.0;
-    rest.rim_base = 0.3;
+    rest.rim = if flat_mode { 0.08 } else { 1.0 };
+    rest.rim_base = if flat_mode { 0.5 } else { 0.3 };
     rest.rim_width = 0.6 * k.max(1.0).sqrt();
     rest.light_spill = 0.0;
-    rest.shadow = 0.15;
+    rest.shadow = if flat_mode { 0.06 } else { 0.15 };
     rest.shadow_radius = 9.0 * k;
     rest.shadow_y = 2.5 * k;
     rest.shadow_tint = 0.0;
     rest.shadow_hollow = 0.0;
     rest.tint = Some(knob);
     rest.tint_follow = 0.0;
+    if flat_mode {
+        lens = rest;
+    }
     let t = f.lift.clamp(0.0, 1.0);
     let mut m = rest.lerp(&lens, t);
     // The knob turns clear early in the lift, the lens keeps growing after.
-    m.tint = Some(knob.fade((1.0 - t * 1.35).max(0.0).powf(1.2)));
+    m.tint = Some(if flat_mode {
+        knob
+    } else {
+        knob.fade((1.0 - t * 1.35).max(0.0).powf(1.2))
+    });
     m.tint_follow = 0.0;
-    m.blur = lerp(9.0, lens.blur, (t * 1.1).min(1.0));
+    m.blur = if flat_mode {
+        0.0
+    } else {
+        lerp(9.0, lens.blur, (t * 1.1).min(1.0))
+    };
     let mut g = Glass::new(rect, Corner::Capsule, m);
-    g.light_bend = f.bend;
+    g.light_bend = if flat_mode { 0.0 } else { f.bend };
     g
 }
 

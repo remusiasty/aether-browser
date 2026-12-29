@@ -493,7 +493,10 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
         // and bottom edges and reaches a little into the body.
         let level = n.y * n.y;
         let by_level = level * (line + g.inner_glow * exp(-depth / max(2.7 * G.ppp, 1.0)));
-        let rim_rgb = mix(vec3f(1.0), min(vibrance(c, 1.4) * 1.5 + 0.15, vec3f(1.0)), 0.25);
+        // Only add colorful chromatic glint when Liquid Glass optical refraction/dispersion is active.
+        let refract_active = clamp((abs(g.inner_amount) + abs(g.outer_amount) + g.dispersion * 40.0) * 0.25, 0.0, 1.0);
+        let colored_rim = mix(vec3f(1.0), min(vibrance(c, 1.4) * 1.5 + 0.15, vec3f(1.0)), 0.25);
+        let rim_rgb = mix(vec3f(1.0), colored_rim, refract_active);
         c = mix(c, rim_rgb, clamp(g.rim * by_light * (1.0 - g.edge_sides), 0.0, 1.0) * op);
         // The even light adds up with the glass and keeps its color.
         let added = g.rim * by_level * mix(0.33, 0.72, g.tint.z) * g.edge_sides * op;

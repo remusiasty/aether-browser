@@ -244,11 +244,44 @@ struct Live {
     /// How often in a row a new device could not be made.
     failed: u32,
     cursor: Cursor,
+    borderless_cursor: Option<CursorIcon>,
+    applied_cursor: CursorIcon,
     access: accesskit_winit::Adapter,
     /// Caret rectangle given to the input method, `None` while no field has focus.
     ime: Option<Rect>,
     /// The touch that moves the pointer. Other fingers do nothing.
     finger: Option<u64>,
+}
+
+fn to_winit_cursor(cursor: Cursor) -> CursorIcon {
+    match cursor {
+        Cursor::Default => CursorIcon::Default,
+        Cursor::Pointer => CursorIcon::Pointer,
+        Cursor::Text => CursorIcon::Text,
+        Cursor::Grab => CursorIcon::Grab,
+        Cursor::Grabbing => CursorIcon::Grabbing,
+        Cursor::ResizeHorizontal => CursorIcon::EwResize,
+        Cursor::ResizeVertical => CursorIcon::NsResize,
+        Cursor::ResizeNwSe => CursorIcon::NwseResize,
+        Cursor::ResizeNeSw => CursorIcon::NeswResize,
+        Cursor::Move => CursorIcon::Move,
+        Cursor::Crosshair => CursorIcon::Crosshair,
+        Cursor::Wait => CursorIcon::Wait,
+        Cursor::Progress => CursorIcon::Progress,
+        Cursor::NotAllowed => CursorIcon::NotAllowed,
+    }
+}
+
+impl Live {
+    fn sync_cursor_icon(&mut self) {
+        let desired = self
+            .borderless_cursor
+            .unwrap_or_else(|| to_winit_cursor(self.cursor));
+        if self.applied_cursor != desired {
+            self.applied_cursor = desired;
+            self.window.set_cursor(desired);
+        }
+    }
 }
 
 /// What is drawn with: gone as a whole when the graphics device is lost.
@@ -323,6 +356,25 @@ struct Host<A: App> {
     window_dark: Option<bool>,
     /// The minimum size last given to the window, from the content.
     min_applied: Option<Vec2>,
+    reenable_transitions_at: Option<Instant>,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinMonitorInfo {
+    cb_size: u32,
+    rc_monitor: WinRect,
+    rc_work: WinRect,
+    dw_flags: u32,
 }
 
 #[cfg(target_os = "windows")]
@@ -332,6 +384,88 @@ unsafe extern "system" {
     fn GetSystemMetrics(nIndex: i32) -> i32;
     fn SetCapture(hWnd: isize) -> isize;
     fn ReleaseCapture() -> i32;
+    fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+    fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut WinMonitorInfo) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        hwnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        dw_attribute: u32,
+        pv_attribute: *const core::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn set_dwm_transitions_disabled(window: &Window, disabled: bool) {
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    if let Some(hwnd) = win32_hwnd(window) {
+        let val: i32 = i32::from(disabled);
+        // SAFETY: Valid HWND and stack i32 matching DWMWA_TRANSITIONS_FORCEDISABLED ABI.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const val).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn snap_hidden_window_to_work_area(window: &Window) {
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    let Some(hwnd) = win32_hwnd(window) else {
+        return;
+    };
+    let mut info = WinMonitorInfo {
+        cb_size: std::mem::size_of::<WinMonitorInfo>() as u32,
+        rc_monitor: WinRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rc_work: WinRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dw_flags: 0,
+    };
+    // SAFETY: Standard Win32 monitor work-area query and hidden SWP placement before swapchain init.
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !hmon.eq(&0) && GetMonitorInfoW(hmon, &raw mut info) != 0 {
+            let w = (info.rc_work.right - info.rc_work.left).max(1);
+            let h = (info.rc_work.bottom - info.rc_work.top).max(1);
+            let _ = SetWindowPos(
+                hwnd,
+                0,
+                info.rc_work.left,
+                info.rc_work.top,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -386,6 +520,7 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         trace: Trace::open(),
         window_dark: None,
         min_applied: None,
+        reenable_transitions_at: None,
     };
     el.run_app(&mut host).map_err(|e| e.to_string())?;
     match host.error {
@@ -397,24 +532,33 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
 impl<A: App> Host<A> {
     fn create(&mut self, el: &ActiveEventLoop) -> Result<Live, String> {
         let o = &self.options;
+        let monitor = el
+            .primary_monitor()
+            .or_else(|| el.available_monitors().next());
         let init_size = if o.maximized {
-            el.primary_monitor()
-                .or_else(|| el.available_monitors().next())
+            monitor
+                .as_ref()
                 .map(|m| m.size().to_logical::<f32>(m.scale_factor()))
                 .map(|s| (s.width, s.height))
                 .unwrap_or(o.size)
         } else {
             o.size
         };
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(&o.title)
             .with_decorations(o.decorations)
             .with_inner_size(LogicalSize::new(init_size.0, init_size.1))
             // Do NOT pass `.with_maximized(true)` with `.with_visible(false)`: on Win32
             // `winit` calls `ShowWindow(SW_MAXIMIZE)` before `ShowWindow(SW_HIDE)`, flashing
-            // a blank window at startup. We maximize only after painting Frame 1 in `resumed()`.
+            // a blank window at startup. We place at the monitor origin and maximize only after
+            // painting Frame 1.
             .with_maximized(false)
             .with_visible(false);
+        if o.maximized
+            && let Some(ref m) = monitor
+        {
+            attrs = attrs.with_position(m.position());
+        }
         let attrs = match o.min_size {
             Some((w, h)) => attrs.with_min_inner_size(LogicalSize::new(w, h)),
             None => attrs,
@@ -430,6 +574,10 @@ impl<A: App> Host<A> {
             None => attrs,
         };
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        #[cfg(target_os = "windows")]
+        if o.maximized {
+            snap_hidden_window_to_work_area(&window);
+        }
         let proxy = self.proxy.clone();
         self.ctx.set_waker(Waker(Arc::new(move || {
             let _ = proxy.send_event(HostEvent::Wake);
@@ -444,6 +592,9 @@ impl<A: App> Host<A> {
         let (gpu_name, gpu_low) = g.gpu.hardware_hint();
         self.ctx.gpu_name = gpu_name;
         self.ctx.gpu_is_low_end = gpu_low;
+        self.ctx.gpu_backend = Some(g.gpu.adapter.get_info().backend);
+        self.ctx.wgpu_device = Some(g.gpu.device.clone());
+        self.ctx.wgpu_queue = Some(g.gpu.queue.clone());
         let graphics = Some(g);
         let cursor = Cursor::Default;
         Ok(Live {
@@ -451,6 +602,8 @@ impl<A: App> Host<A> {
             graphics,
             failed: 0,
             cursor,
+            borderless_cursor: None,
+            applied_cursor: CursorIcon::Default,
             access,
             ime: None,
             finger: None,
@@ -470,11 +623,17 @@ impl<A: App> Host<A> {
         }
         // The old surface has to go before the window can have a new one.
         live.graphics = None;
+        self.ctx.gpu_backend = None;
+        self.ctx.wgpu_device = None;
+        self.ctx.wgpu_queue = None;
         match Graphics::new(&live.window, &self.options) {
             Ok(g) => {
                 let (gpu_name, gpu_low) = g.gpu.hardware_hint();
                 self.ctx.gpu_name = gpu_name;
                 self.ctx.gpu_is_low_end = gpu_low;
+                self.ctx.gpu_backend = Some(g.gpu.adapter.get_info().backend);
+                self.ctx.wgpu_device = Some(g.gpu.device.clone());
+                self.ctx.wgpu_queue = Some(g.gpu.queue.clone());
                 live.graphics = Some(g);
                 live.failed = 0;
                 self.ctx.graphics_lost();
@@ -627,6 +786,20 @@ impl<A: App> Host<A> {
                 g.renderer.add_image(u.id, u.w, u.h, &u.rgba);
             }
         }
+        for u in self.ctx.rect_uploads.drain(..) {
+            g.renderer.update_image_rect(
+                u.id, u.full_w, u.full_h, u.x, u.y, u.rw, u.rh, &u.data, u.bgra,
+            );
+        }
+        if !self.ctx.gpu_copies.is_empty() {
+            let copies: Vec<_> = self
+                .ctx
+                .gpu_copies
+                .drain(..)
+                .map(|c| (c.id, c.w, c.h, c.src))
+                .collect();
+            g.renderer.copy_external_textures(&copies);
+        }
         for id in self.ctx.removed_images.drain(..) {
             g.renderer.remove_image(id);
         }
@@ -698,25 +871,8 @@ impl<A: App> Host<A> {
             let _ = t.out.flush();
         }
 
-        if live.cursor != self.ctx.cursor {
-            live.cursor = self.ctx.cursor;
-            live.window.set_cursor(match live.cursor {
-                Cursor::Default => CursorIcon::Default,
-                Cursor::Pointer => CursorIcon::Pointer,
-                Cursor::Text => CursorIcon::Text,
-                Cursor::Grab => CursorIcon::Grab,
-                Cursor::Grabbing => CursorIcon::Grabbing,
-                Cursor::ResizeHorizontal => CursorIcon::EwResize,
-                Cursor::ResizeVertical => CursorIcon::NsResize,
-                Cursor::ResizeNwSe => CursorIcon::NwseResize,
-                Cursor::ResizeNeSw => CursorIcon::NeswResize,
-                Cursor::Move => CursorIcon::Move,
-                Cursor::Crosshair => CursorIcon::Crosshair,
-                Cursor::Wait => CursorIcon::Wait,
-                Cursor::Progress => CursorIcon::Progress,
-                Cursor::NotAllowed => CursorIcon::NotAllowed,
-            });
-        }
+        live.cursor = self.ctx.cursor;
+        live.sync_cursor_icon();
         self.was_animating = self.ctx.wants_repaint();
         self.redraw |= self.was_animating;
         self.wake_at = self
@@ -810,6 +966,18 @@ impl<A: App> Host<A> {
                         self.redraw = true;
                     }
                 }
+                HostCommand::ToggleFullscreenWindow => {
+                    if let Some(l) = &self.live {
+                        let next = if l.window.fullscreen().is_some() {
+                            None
+                        } else {
+                            Some(winit::window::Fullscreen::Borderless(None))
+                        };
+                        l.window.set_fullscreen(next);
+                        self.ctx.window_maximized = l.window.is_maximized();
+                        self.redraw = true;
+                    }
+                }
                 HostCommand::StartResize(code) => {
                     if let Some(l) = &self.live {
                         use winit::window::ResizeDirection as D;
@@ -853,7 +1021,18 @@ impl<A: App> Host<A> {
                 NamedKey::End => Key::End,
                 NamedKey::PageUp => Key::PageUp,
                 NamedKey::PageDown => Key::PageDown,
+                NamedKey::F1 => Key::F1,
+                NamedKey::F2 => Key::F2,
+                NamedKey::F3 => Key::F3,
+                NamedKey::F4 => Key::F4,
                 NamedKey::F5 => Key::F5,
+                NamedKey::F6 => Key::F6,
+                NamedKey::F7 => Key::F7,
+                NamedKey::F8 => Key::F8,
+                NamedKey::F9 => Key::F9,
+                NamedKey::F10 => Key::F10,
+                NamedKey::F11 => Key::F11,
+                NamedKey::F12 => Key::F12,
                 _ => return None,
             },
             WKey::Character(s) => {
@@ -866,6 +1045,25 @@ impl<A: App> Host<A> {
             }
             _ => return None,
         })
+    }
+
+    fn show_configured_window(&mut self) {
+        let Some(l) = &self.live else { return };
+        if !self.options.visible {
+            return;
+        }
+        if self.options.maximized {
+            #[cfg(target_os = "windows")]
+            {
+                set_dwm_transitions_disabled(&l.window, true);
+                self.reenable_transitions_at = Some(Instant::now() + Duration::from_millis(160));
+            }
+            l.window.set_maximized(true);
+            l.window.set_visible(true);
+            self.ctx.window_maximized = l.window.is_maximized();
+        } else {
+            l.window.set_visible(true);
+        }
     }
 }
 
@@ -901,14 +1099,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 self.live = Some(l);
                 self.app.setup(&mut self.ctx);
                 self.frame();
-                if let Some(l) = &self.live
-                    && self.options.visible
-                {
-                    l.window.set_visible(true);
-                    if self.options.maximized {
-                        l.window.set_maximized(true);
-                    }
-                }
+                self.show_configured_window();
                 self.redraw = true;
                 self.run_commands(el);
             }
@@ -945,14 +1136,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                     el.exit();
                     return;
                 }
-                if let Some(l) = &self.live
-                    && self.options.visible
-                {
-                    l.window.set_visible(true);
-                    if self.options.maximized {
-                        l.window.set_maximized(true);
-                    }
-                }
+                self.show_configured_window();
             }
             WindowEvent::RedrawRequested => {
                 self.redraw = false;
@@ -962,19 +1146,27 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f32>(ppp);
                 if !self.options.decorations
-                    && let Some(l) = &self.live
-                    && !l.window.is_maximized()
+                    && let Some(l) = &mut self.live
                 {
-                    let inner = l.window.inner_size().to_logical::<f32>(ppp);
-                    if let Some((_code, icon)) =
-                        borderless_edge(p.x, p.y, inner.width, inner.height)
-                    {
-                        l.window.set_cursor(icon);
+                    if !l.window.is_maximized() {
+                        let inner = l.window.inner_size().to_logical::<f32>(ppp);
+                        l.borderless_cursor =
+                            borderless_edge(p.x, p.y, inner.width, inner.height).map(|(_, i)| i);
+                    } else {
+                        l.borderless_cursor = None;
                     }
+                    l.sync_cursor_icon();
                 }
                 self.events.push(Event::PointerMoved(vec2(p.x, p.y)));
             }
-            WindowEvent::CursorLeft { .. } => self.events.push(Event::PointerLeft),
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(l) = &mut self.live {
+                    l.borderless_cursor = None;
+                    l.cursor = Cursor::Default;
+                    l.sync_cursor_icon();
+                }
+                self.events.push(Event::PointerLeft);
+            }
             WindowEvent::MouseInput { state, button, .. } => match (state, button) {
                 (ElementState::Pressed, MouseButton::Left) => {
                     if !self.options.decorations
@@ -1142,6 +1334,13 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
         }
         let Some(live) = &mut self.live else { return };
         let now = Instant::now();
+        #[cfg(target_os = "windows")]
+        if let Some(at) = self.reenable_transitions_at
+            && at <= now
+        {
+            set_dwm_transitions_disabled(&live.window, false);
+            self.reenable_transitions_at = None;
+        }
         if self.wake_at.is_some_and(|at| at <= now) {
             self.wake_at = None;
             self.redraw = true;
@@ -1152,7 +1351,10 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             return;
         }
         // Nothing to draw, but measurements may still be on their way.
-        let mut until = self.wake_at;
+        let mut until = match (self.wake_at, self.reenable_transitions_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         if let Some(g) = &mut live.graphics
             && g.renderer.stats_pending()
         {

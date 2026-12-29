@@ -1,4 +1,4 @@
-use crate::config::{AppearanceMode, BackdropKind, GlassSettings};
+use crate::config::{AppearanceMode, BackdropKind, ContainerProfile, GlassSettings};
 use crate::platform::{app_data_dir, current_desktop_wallpaper_path, detect_system_dark_theme};
 use rust_glass::material::Material;
 use rust_glass::paint::ImageId;
@@ -310,6 +310,9 @@ impl BackdropRenderer {
         };
         // Stream RGBA directly in-place: zero texture reallocation & zero CPU mipmap churn.
         ctx.update_image_rgba(img_id, w, h, rgba);
+        if !matches!(glass.backdrop_kind, BackdropKind::CustomImage) {
+            self.custom_cache = None;
+        }
         self.active_key = Some(key);
         self.using_placeholder = placeholder;
         if placeholder {
@@ -447,16 +450,18 @@ pub fn sync_theme_to_glass(
             outer_depth: 0.0,
             pinch: 0.0,
             dispersion: 0.0,
+            across_dispersion: 0.0,
+            corner_dispersion: 0.0,
             blur: blur_px * 0.82,
             dark_range: exp_range_dark,
             light_range: exp_range_light,
             range_slope: (0.34, 0.90),
             dark_edge: 0.0,
             edge_sides: 0.0,
-            rim: if dark { 0.10 } else { 0.14 },
-            rim_base: if dark { 0.22 } else { 0.45 },
+            rim: if dark { 0.08 } else { 0.10 },
+            rim_base: if dark { 0.35 } else { 0.50 },
             light_spill: 0.0,
-            inner_glow: if dark { 0.03 } else { 0.06 },
+            inner_glow: 0.0,
             inner_shadow: 0.0,
             tint: exp_tint,
             tint_follow: 0.25,
@@ -469,29 +474,66 @@ pub fn sync_theme_to_glass(
             outer_depth: 0.0,
             pinch: 0.0,
             dispersion: 0.0,
+            across_dispersion: 0.0,
+            corner_dispersion: 0.0,
             blur: blur_px,
             dark_range: exp_range_dark,
             light_range: exp_range_light,
             range_slope: (0.34, 0.90),
             dark_edge: 0.0,
             edge_sides: 0.0,
-            rim: if dark { 0.12 } else { 0.16 },
-            rim_base: if dark { 0.25 } else { 0.48 },
+            rim: if dark { 0.09 } else { 0.12 },
+            rim_base: if dark { 0.35 } else { 0.50 },
             light_spill: 0.0,
-            inner_glow: if dark { 0.04 } else { 0.08 },
+            inner_glow: 0.0,
             inner_shadow: 0.0,
-            shadow: 0.20,
+            shadow: 0.16,
             tint: exp_tint,
             tint_follow: 0.25,
             ..Material::THICK
         };
+        ctx.theme.clear = Material {
+            refraction: 0.0,
+            outer_refraction: 0.0,
+            pinch: 0.0,
+            dispersion: 0.0,
+            across_dispersion: 0.0,
+            corner_dispersion: 0.0,
+            dark_edge: 0.0,
+            edge_sides: 0.0,
+            light_spill: 0.0,
+            inner_glow: 0.0,
+            inner_shadow: 0.0,
+            rim: if dark { 0.08 } else { 0.10 },
+            ..ctx.theme.regular
+        };
+        ctx.theme.lens = Material {
+            refraction: 0.0,
+            outer_refraction: 0.0,
+            pinch: 0.0,
+            dispersion: 0.0,
+            across_dispersion: 0.0,
+            corner_dispersion: 0.0,
+            blur: 0.0,
+            dark_edge: 0.0,
+            edge_sides: 0.0,
+            light_spill: 0.0,
+            inner_glow: 0.0,
+            inner_shadow: 0.0,
+            rim: 0.08,
+            rim_base: 0.5,
+            shadow_tint: 0.0,
+            ..Material::LENS
+        };
+        ctx.theme.blob = ctx.theme.lens;
+        ctx.theme.blob_labels = ctx.theme.lens;
         return;
     }
 
     if !effective.uses_blurred_wallpaper() || g.reduced_transparency || g.low_end_mode {
         ctx.theme.reduce_transparency = true;
         ctx.theme.glass_tint = 0.94;
-        // Zero optical rim refraction/pinch on opaque themes so panel edges stay crisp and uniform.
+        // Zero optical rim refraction/dispersion/vibrance across every surface when Glass is off.
         ctx.theme.regular = Material {
             refraction: 0.0,
             depth: 0.0,
@@ -499,11 +541,14 @@ pub fn sync_theme_to_glass(
             outer_depth: 0.0,
             pinch: 0.0,
             dispersion: 0.0,
+            across_dispersion: 0.0,
+            corner_dispersion: 0.0,
             blur: 0.0,
             dark_edge: 0.0,
             edge_sides: 0.0,
-            rim: 0.16,
+            rim: if dark { 0.08 } else { 0.10 },
             rim_base: 0.5,
+            light_spill: 0.0,
             inner_glow: 0.0,
             inner_shadow: 0.0,
             ..Material::REGULAR
@@ -515,15 +560,39 @@ pub fn sync_theme_to_glass(
             outer_depth: 0.0,
             pinch: 0.0,
             dispersion: 0.0,
+            across_dispersion: 0.0,
+            corner_dispersion: 0.0,
             blur: 0.0,
             dark_edge: 0.0,
             edge_sides: 0.0,
-            rim: 0.18,
+            rim: if dark { 0.09 } else { 0.11 },
             rim_base: 0.5,
+            light_spill: 0.0,
             inner_glow: 0.0,
             inner_shadow: 0.0,
             ..Material::THICK
         };
+        ctx.theme.clear = ctx.theme.regular;
+        ctx.theme.lens = Material {
+            refraction: 0.0,
+            outer_refraction: 0.0,
+            pinch: 0.0,
+            dispersion: 0.0,
+            across_dispersion: 0.0,
+            corner_dispersion: 0.0,
+            blur: 0.0,
+            dark_edge: 0.0,
+            edge_sides: 0.0,
+            rim: 0.08,
+            rim_base: 0.5,
+            light_spill: 0.0,
+            inner_glow: 0.0,
+            inner_shadow: 0.0,
+            shadow_tint: 0.0,
+            ..Material::LENS
+        };
+        ctx.theme.blob = ctx.theme.lens;
+        ctx.theme.blob_labels = ctx.theme.lens;
         return;
     }
 
@@ -812,6 +881,96 @@ fn hash_noise(x: u32, y: u32) -> f32 {
     n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
     let bits = (n ^ (n >> 16)) & 0xFFFF;
     (bits as f32 / 65535.0) - 0.5
+}
+
+/// Visual identity (label, optional emoji, vector icon & accent color) resolved for a container.
+#[derive(Debug, Clone)]
+pub struct ContainerVisual {
+    pub name: String,
+    pub emoji: String,
+    pub icon: Icon,
+    pub color: Color,
+}
+
+/// Maps a persisted container `icon_key` string onto a built-in vector [`Icon`].
+pub fn container_vector_icon(key: &str) -> Icon {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "globe" | "circle" => Icon::Globe,
+        "layers" | "work" | "briefcase" => Icon::Layers,
+        "star" | "shopping" => Icon::Star,
+        "shield" | "banking" => Icon::Shield,
+        "lock" | "vault" => Icon::Lock,
+        "flash" | "dev" => Icon::Flash,
+        "heart" | "social" => Icon::Heart,
+        "folder" => Icon::Folder,
+        "calendar" => Icon::Calendar,
+        "pin" => Icon::Pin,
+        "flag" => Icon::Flag,
+        _ => Icon::User,
+    }
+}
+
+/// Resolves visual badge metadata for `container_id` (handling Private / legacy IDs cleanly).
+pub fn resolve_container_visual(
+    containers: &[ContainerProfile],
+    container_id: u32,
+) -> ContainerVisual {
+    if container_id == 1 {
+        return ContainerVisual {
+            name: "Private".to_owned(),
+            emoji: "🕵️".to_owned(),
+            icon: Icon::Incognito,
+            color: Color::rgb(0.68, 0.45, 0.98),
+        };
+    }
+    if let Some(cont) = containers.iter().find(|c| c.id == container_id) {
+        return ContainerVisual {
+            name: cont.name.clone(),
+            emoji: cont.emoji.clone(),
+            icon: container_vector_icon(&cont.icon_key),
+            color: parse_hex_color(&cont.color_hex).unwrap_or(Color::rgb(0.32, 0.58, 0.96)),
+        };
+    }
+    ContainerVisual {
+        name: format!("Container {container_id}"),
+        emoji: String::new(),
+        icon: Icon::Layers,
+        color: Color::rgb(0.50, 0.56, 0.66),
+    }
+}
+
+/// Normalizes any `http(s)` URL into its canonical host key for cached site favicon lookup.
+pub fn favicon_host_key(url: &str) -> String {
+    let trimmed = url.trim();
+    let without = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = without.split(['/', '?', '#']).next().unwrap_or(without);
+    host.strip_prefix("www.")
+        .unwrap_or(host)
+        .to_ascii_lowercase()
+}
+
+/// Resolves a website favicon from per-session icons first, falling back to persisted host icons.
+pub fn lookup_favicon_for_session_or_url(
+    session_id: Option<&str>,
+    url: &str,
+    tab_favicons: &std::collections::HashMap<String, ImageId>,
+    host_favicons: &std::collections::HashMap<String, ImageId>,
+) -> Option<ImageId> {
+    if let Some(sid) = session_id
+        && let Some(&img) = tab_favicons.get(sid)
+    {
+        return Some(img);
+    }
+    let host = favicon_host_key(url);
+    if !host.is_empty()
+        && let Some(&img) = host_favicons.get(&host)
+    {
+        return Some(img);
+    }
+    None
 }
 
 #[cfg(test)]
