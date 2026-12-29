@@ -105,6 +105,13 @@ struct ApiCommit {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ApiCommitOrList {
+    List(Vec<ApiCommit>),
+    Single(ApiCommit),
+}
+
+#[derive(Debug, Deserialize)]
 struct ApiTag {
     name: String,
 }
@@ -339,8 +346,15 @@ pub fn parse_github_main_commit_json(
     last_known_sha: Option<&str>,
     build_commit: &str,
 ) -> Result<MainBranchCommitInfo, String> {
-    let api: ApiCommit =
-        serde_json::from_str(json_str).map_err(|e| format!("Invalid GitHub commit JSON: {e}"))?;
+    let api = match serde_json::from_str::<ApiCommitOrList>(json_str)
+        .map_err(|e| format!("Invalid GitHub commit JSON: {e}"))?
+    {
+        ApiCommitOrList::Single(c) => c,
+        ApiCommitOrList::List(list) => list
+            .into_iter()
+            .next()
+            .ok_or_else(|| "GitHub branch has no commits yet".to_owned())?,
+    };
     let short_sha: String = api.sha.chars().take(7).collect();
     let first_line = api
         .commit
@@ -416,7 +430,7 @@ pub fn check_github_updates_with_source(
         match http_get_bytes(
             REPO_API_RELEASES_LIST,
             "application/vnd.github+json",
-            512 * 1024,
+            4 * 1024 * 1024,
         ) {
             Ok((200, rbody)) => {
                 if let Ok(rstr) = String::from_utf8(rbody) {
@@ -455,7 +469,7 @@ pub fn check_github_updates_with_source(
             && let Ok((200, body)) = http_get_bytes(
                 REPO_API_RELEASES_LATEST,
                 "application/vnd.github+json",
-                512 * 1024,
+                4 * 1024 * 1024,
             )
             && let Ok(s) = String::from_utf8(body)
             && let Ok(rel) = parse_github_release_json(&s)
@@ -478,9 +492,11 @@ pub fn check_github_updates_with_source(
 
         // Tag fallback when no formal GitHub Release exists yet on Stable.
         if latest_release.is_none() {
-            if let Ok((200, tbody)) =
-                http_get_bytes(REPO_API_TAGS, "application/vnd.github+json", 256 * 1024)
-                && let Ok(tstr) = String::from_utf8(tbody)
+            if let Ok((200, tbody)) = http_get_bytes(
+                REPO_API_TAGS,
+                "application/vnd.github+json",
+                2 * 1024 * 1024,
+            ) && let Ok(tstr) = String::from_utf8(tbody)
                 && let Ok(Some(newer_tag)) = parse_github_tags_newest(&tstr, APP_VERSION, channel)
             {
                 let clean = newer_tag
@@ -517,7 +533,7 @@ pub fn check_github_updates_with_source(
         detect_source_repo_dir(preferred_source_dir).and_then(|d| current_local_git_head(&d));
     let mut main_commit = None;
     let branch_api = branch_commit_api_url(&branch_name);
-    match http_get_bytes(&branch_api, "application/vnd.github+json", 512 * 1024) {
+    match http_get_bytes(&branch_api, "application/vnd.github+json", 4 * 1024 * 1024) {
         Ok((200, body)) => match String::from_utf8(body)
             .map_err(|e| e.to_string())
             .and_then(|s| parse_github_main_commit_json(&s, last_known_sha, BUILD_COMMIT))
@@ -1464,6 +1480,13 @@ mod tests {
         assert_eq!(info.message, "Bump version to 0.1.1");
         assert!(info.changed_vs_last);
         assert!(info.changed_vs_build);
+
+        // Compact list response from `/commits?sha=<branch>&per_page=1` avoids large file patches.
+        let list_json = format!("[{commit_json}]");
+        let list_info = parse_github_main_commit_json(&list_json, Some("1111111"), "1111111")?;
+        assert_eq!(list_info.sha, "abcdef1234567890");
+        assert_eq!(list_info.short_sha, "abcdef1");
+        assert!(branch_commit_api_url("dev").contains("commits?sha=dev&per_page=1"));
 
         assert!(is_trusted_github_asset_url(
             "https://github.com/remusiasty/aether-browser/releases/download/v0.1.1/setup.exe"

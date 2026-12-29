@@ -24,13 +24,16 @@ pub const REPO_API_RELEASES_LATEST: &str =
 pub const REPO_API_RELEASES_LIST: &str =
     "https://api.github.com/repos/remusiasty/aether-browser/releases?per_page=10";
 pub const REPO_API_MAIN_COMMIT: &str =
-    "https://api.github.com/repos/remusiasty/aether-browser/commits/main";
+    "https://api.github.com/repos/remusiasty/aether-browser/commits?sha=main&per_page=1";
 pub const REPO_API_TAGS: &str =
     "https://api.github.com/repos/remusiasty/aether-browser/tags?per_page=15";
 
 /// Returns the GitHub REST commit API endpoint for a tracked release branch (`dev`, `beta`, `main`).
+/// Uses `per_page=1` list form (compact ~2 KB JSON without multi-MB `files[].patch` diffs).
 pub fn branch_commit_api_url(branch: &str) -> String {
-    format!("https://api.github.com/repos/remusiasty/aether-browser/commits/{branch}")
+    format!(
+        "https://api.github.com/repos/remusiasty/aether-browser/commits?sha={branch}&per_page=1"
+    )
 }
 
 /// Returns the GitHub web URL for inspecting a tracked release branch (`dev`, `beta`, `main`).
