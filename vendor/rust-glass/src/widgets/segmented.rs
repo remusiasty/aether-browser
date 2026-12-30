@@ -373,10 +373,10 @@ impl Widget for Segmented<'_> {
             glass.material.shadow *= lerp(0.17, 0.54, lift);
             glass.material.shadow_radius *= 1.0 + 0.84 * lift;
             glass.material.shadow_y *= 1.0 + 0.23 * lift;
-            glass.material.shadow_tint = 0.285 * lift;
+            glass.material.shadow_tint = 0.0;
             glass.material.shadow_hollow = 0.0;
         }
-        glass.material.saturation = 1.0;
+        glass.material.saturation = ui.ctx.theme.lens.saturation.min(1.0);
         glass.material.light_range.0 = 0.0;
         glass.material.dark_range.0 = 0.0;
         let grow = if flat_mode { 1.0 } else { 1.0 + 0.15 * lift };

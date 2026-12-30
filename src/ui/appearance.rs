@@ -680,40 +680,59 @@ pub fn sync_theme_to_glass(
 
     ctx.theme.glass_tint = (0.14 + tint * 0.56 + opacity * 0.24).clamp(0.14, 0.92);
 
-    // At 0% Frosted -> pure Liquid Glass crystal clarity (~0.6px blur, vivid edge refraction).
-    // At 100% Frosted -> heavy matte frosted diffusion (~20px blur).
-    let blur_px = 0.6 + frosted * frosted * 19.4;
-    let refraction_px = 14.0 + edge_refract * 24.0 * (1.0 - frosted * 0.35);
-    let depth_px = 12.0 + edge_refract * 16.0;
+    // At 0% Frosted -> pure Liquid Glass crystal clarity (~0.5px blur, vivid edge refraction).
+    // At 100% Frosted -> heavy matte frosted diffusion (~24px blur).
+    let blur_px = 0.5 + frosted * frosted * 23.5;
+    let refraction_px = 14.0 + edge_refract * 20.0 * (1.0 - frosted * 0.35);
+    let depth_px = 11.0 + edge_refract * 14.0;
     let rim_strength = if specular_refraction {
-        0.34 + edge_refract * 0.54
+        0.30 + edge_refract * 0.46
     } else {
-        0.20 + edge_refract * 0.28
+        0.18 + edge_refract * 0.24
     };
     let dispersion = if specular_refraction {
-        0.08 + edge_refract * 0.20 * (1.0 - frosted * 0.5)
+        0.04 + edge_refract * 0.09 * (1.0 - frosted * 0.5)
     } else {
         0.0
     };
 
-    let lo_dark = (0.04 + opacity * 0.14).clamp(0.04, 0.35);
-    let hi_dark = (0.28 + opacity * 0.36).clamp(0.28, 0.72);
+    let lo_dark = (0.06 + opacity * 0.12).clamp(0.06, 0.30);
+    let hi_dark = (0.48 + opacity * 0.24).clamp(0.48, 0.74);
+    let base_tint = if dark {
+        Some(Color::rgba(
+            0.025,
+            0.030,
+            0.044,
+            (0.14 + opacity * 0.22 + tint * 0.14).clamp(0.12, 0.48),
+        ))
+    } else {
+        Some(Color::rgba(
+            0.97,
+            0.98,
+            1.0,
+            (0.12 + opacity * 0.18 + tint * 0.12).clamp(0.10, 0.44),
+        ))
+    };
+    let reg_sat = (0.56 - frosted * 0.14).clamp(0.38, 0.60);
+    let thick_sat = (0.48 - frosted * 0.14).clamp(0.34, 0.52);
     ctx.theme.regular = Material {
         refraction: refraction_px * 0.85,
         depth: depth_px * 0.85,
-        outer_refraction: 2.5 + edge_refract * 2.5,
-        outer_depth: 4.0,
+        outer_refraction: 2.2 + edge_refract * 2.0,
+        outer_depth: 3.6,
         dispersion,
         blur: blur_px * 0.65,
         dark_range: (lo_dark, hi_dark),
         light_range: (0.48, 0.992),
         rim: rim_strength * 0.85,
         rim_base: 0.36,
-        dark_edge: 0.28,
+        dark_edge: 0.24,
         edge_sides: 1.0,
-        saturation: 0.92,
+        saturation: reg_sat,
         light_spill: 0.0,
-        inner_glow: 0.14 + edge_refract * 0.18,
+        inner_glow: 0.12 + edge_refract * 0.14,
+        tint: base_tint,
+        tint_follow: 0.40,
         shadow_tint: 0.0,
         ..Material::REGULAR
     };
@@ -721,37 +740,43 @@ pub fn sync_theme_to_glass(
     ctx.theme.thick = Material {
         refraction: refraction_px,
         depth: depth_px,
-        outer_refraction: 2.2 + edge_refract * 2.2,
-        outer_depth: 4.0,
+        outer_refraction: 2.0 + edge_refract * 2.0,
+        outer_depth: 3.8,
         dispersion,
-        blur: blur_px.max(24.0),
-        saturation: 0.90,
+        blur: blur_px,
+        saturation: thick_sat,
         dark_range: (lo_dark, hi_dark),
         light_range: (0.50, 0.992),
         rim: rim_strength,
         rim_base: 0.38,
-        dark_edge: 0.28,
+        dark_edge: 0.24,
         edge_sides: 1.0,
         light_spill: 0.0,
-        inner_glow: 0.16 + edge_refract * 0.18,
-        shadow: 0.14 + opacity * 0.12,
+        inner_glow: 0.14 + edge_refract * 0.16,
+        tint: base_tint,
+        tint_follow: 0.45,
+        shadow: 0.14 + opacity * 0.10,
         shadow_tint: 0.0,
         ..Material::THICK
     };
     ctx.theme.clear = ctx.theme.regular;
     ctx.theme.lens = Material {
-        refraction: 14.0 + edge_refract * 20.0,
-        depth: 12.0 + edge_refract * 12.0,
-        outer_refraction: 2.2 + edge_refract * 1.8,
-        outer_depth: 3.5,
+        refraction: 14.0 + edge_refract * 18.0,
+        depth: 11.0 + edge_refract * 11.0,
+        outer_refraction: 2.0 + edge_refract * 1.6,
+        outer_depth: 3.2,
         dispersion: if specular_refraction {
-            0.06 + edge_refract * 0.14
+            0.03 + edge_refract * 0.06
         } else {
             0.0
         },
-        blur: 0.6 + frosted * 2.4,
-        rim: (0.72 + edge_refract * 0.28).clamp(0.5, 1.0),
+        blur: 0.5 + frosted * 2.0,
+        saturation: 0.56,
+        rim: (0.70 + edge_refract * 0.26).clamp(0.5, 0.96),
         rim_base: 0.34,
+        light_spill: 0.0,
+        inner_shadow: 0.0,
+        shadow_tint: 0.0,
         ..Material::LENS
     };
     ctx.theme.blob = ctx.theme.lens;
@@ -1091,6 +1116,21 @@ mod tests {
         assert!(ctx.theme.glass_tint >= 0.14 && ctx.theme.glass_tint <= 0.92);
         assert!(ctx.theme.thick.blur > 10.0);
 
+        let liquid = GlassSettings::default();
+        sync_theme_to_glass(&mut ctx, AppearanceMode::Glass, &liquid, true);
+        assert!(
+            ctx.theme.thick.blur < 3.0 && ctx.theme.thick.refraction >= 14.0,
+            "AppleLiquid preset must stay crystal-clear refractive glass (blur={}, refrac={})",
+            ctx.theme.thick.blur,
+            ctx.theme.thick.refraction
+        );
+        assert!(
+            ctx.theme.thick.saturation <= 0.62 && ctx.theme.regular.saturation <= 0.68,
+            "AppleLiquid preset must suppress color oversaturation (thick={}, reg={})",
+            ctx.theme.thick.saturation,
+            ctx.theme.regular.saturation
+        );
+
         let reduced = GlassSettings {
             reduced_transparency: true,
             ..extreme
@@ -1111,5 +1151,123 @@ mod tests {
         );
         assert_eq!((w, h), (64, 32));
         assert_eq!(rgba.len(), 64 * 32 * 4);
+    }
+
+    #[test]
+    fn gpu_liquid_glass_stays_clear_and_never_oversaturates() {
+        use crate::config::GlassPreset;
+        use rust_glass::headless::Headless;
+        use rust_glass::material::Corner;
+        use rust_glass::widgets::popup::popup_below;
+        use rust_glass::{App, FrameInfo};
+
+        let Ok(mut host) = Headless::new(360, 260, 1.0) else {
+            return;
+        };
+
+        struct GlassScene {
+            glass: GlassSettings,
+        }
+        impl App for GlassScene {
+            fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+                sync_theme_to_glass(ctx, AppearanceMode::Glass, &self.glass, true);
+                let screen = ctx.screen;
+                // Vivid high-chroma striped backdrop (rich cobalt blue + bright coral red)
+                // to expose any frostiness or stacked color oversaturation.
+                let mut bg = ctx.background();
+                bg.fill(screen.expand(32.0), 0.0, Color::rgb(0.10, 0.42, 0.90));
+                bg.fill(
+                    Rect::from_min_size(vec2(140.0, 0.0), vec2(220.0, 260.0)),
+                    0.0,
+                    Color::rgb(0.88, 0.22, 0.16),
+                );
+                // Crisp vertical stripe inside Sidebar region to test Liquid clarity vs Frosted blur
+                bg.fill(
+                    Rect::from_min_size(vec2(90.0, 0.0), vec2(22.0, 260.0)),
+                    0.0,
+                    Color::rgb(0.95, 0.85, 0.20),
+                );
+
+                // Sidebar Panel (Order::Bar)
+                let sb = Rect::from_min_size(vec2(12.0, 12.0), vec2(190.0, 236.0));
+                Panel::new("test-gpu-sb", sb)
+                    .corner(Corner::Radius(20.0))
+                    .show(ctx, |ui| {
+                        ui.label("Sidebar");
+                    });
+
+                // Overlapping Popup (Order::Popup) directly over Sidebar (covers y ~ 50..130, x ~ 80..230)!
+                let anchor = Rect::from_min_size(vec2(80.0, 20.0), vec2(60.0, 24.0));
+                let pop_id = Id::new("test-gpu-overlap-pop");
+                ctx.set_popup(pop_id, true);
+                popup_below(ctx, pop_id, anchor, Corner::Radius(16.0), 150.0, |ui| {
+                    ui.label("Menu Item 1");
+                    ui.label("Menu Item 2");
+                    ui.label("Menu Item 3");
+                });
+            }
+        }
+
+        let px_at = |px: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 360 + x) * 4;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        let hsv_sat = |rgb: [u8; 3]| -> f32 {
+            let r = f32::from(rgb[0]) / 255.0;
+            let g = f32::from(rgb[1]) / 255.0;
+            let b = f32::from(rgb[2]) / 255.0;
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            if mx > 1e-4 { (mx - mn) / mx } else { 0.0 }
+        };
+
+        // 1. Measure AppleLiquid (default Liquid Glass preset)
+        let mut liq = GlassScene {
+            glass: GlassSettings::default(),
+        };
+        host.settle(&mut liq, 1.0);
+        let px_liq = host.pixels().to_vec();
+        let sb_blue = px_at(&px_liq, 50, 170);
+        let sb_red = px_at(&px_liq, 175, 190);
+        let pop_blue = px_at(&px_liq, 125, 72);
+        let pop_red = px_at(&px_liq, 175, 72);
+        // Sample inside and just outside the sharp yellow stripe (x=90..112) inside Sidebar (y=190)
+        let liq_stripe_in = px_at(&px_liq, 101, 190);
+        let liq_stripe_out = px_at(&px_liq, 55, 190);
+        let liq_edge_contrast = (i32::from(liq_stripe_in[0]) - i32::from(liq_stripe_out[0])).abs();
+
+        eprintln!(
+            "LIQUID GPU: sb_blue={sb_blue:?}(s={:.2}) sb_red={sb_red:?}(s={:.2}) pop_blue={pop_blue:?}(s={:.2}) pop_red={pop_red:?}(s={:.2}) stripe_contrast={liq_edge_contrast}",
+            hsv_sat(sb_blue),
+            hsv_sat(sb_red),
+            hsv_sat(pop_blue),
+            hsv_sat(pop_red),
+        );
+
+        assert!(
+            hsv_sat(sb_blue) <= 0.60 && hsv_sat(sb_red) <= 0.55,
+            "Liquid Glass Sidebar must not oversaturate vivid wallpaper (blue={sb_blue:?}, red={sb_red:?})"
+        );
+        assert!(
+            hsv_sat(pop_blue) <= 0.45 && hsv_sat(pop_red) <= 0.45,
+            "Overlapping Popup over Liquid Glass Sidebar must stay desaturated/clean (blue={pop_blue:?}, red={pop_red:?})"
+        );
+
+        // 2. Compare clarity against FrostedMist: Liquid Glass must preserve much sharper stripe contrast than FrostedMist!
+        let mut fr_cfg = GlassSettings::default();
+        GlassPreset::FrostedMist.apply_to(&mut fr_cfg);
+        let mut fr = GlassScene { glass: fr_cfg };
+        host.settle(&mut fr, 1.0);
+        let px_fr = host.pixels().to_vec();
+        let fr_stripe_in = px_at(&px_fr, 101, 190);
+        let fr_stripe_out = px_at(&px_fr, 55, 190);
+        let fr_edge_contrast = (i32::from(fr_stripe_in[0]) - i32::from(fr_stripe_out[0])).abs();
+        eprintln!(
+            "FROSTED GPU: stripe_in={fr_stripe_in:?} stripe_out={fr_stripe_out:?} stripe_contrast={fr_edge_contrast}"
+        );
+        assert!(
+            liq_edge_contrast > fr_edge_contrast + 15,
+            "Liquid preset Sidebar must be noticeably clearer (less blurred) than Frosted preset ({liq_edge_contrast} vs {fr_edge_contrast})"
+        );
     }
 }

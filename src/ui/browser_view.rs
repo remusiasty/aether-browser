@@ -824,7 +824,7 @@ pub fn render_find_bar(
         &ctx.theme.thick,
         rust_glass::geometry::smoothstep(0.0, 1.0, t),
     );
-    mat.saturation = mat.saturation.min(0.84);
+    mat.saturation = mat.saturation.min(0.48);
     mat.light_spill = 0.0;
     mat.dispersion = 0.0;
     mat.shadow_tint = 0.0;

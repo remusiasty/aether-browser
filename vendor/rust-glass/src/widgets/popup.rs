@@ -666,13 +666,13 @@ fn flow(
         _ => (ctx.theme.regular.lerp(&ctx.theme.thick, k), None, None),
     };
     // Prevent Order::Popup menus/popouts over Sidebar or Top Bar glass from oversaturating
-    // overlapping layers or pulling wallpaper color onto popup borders.
-    m.saturation = m.saturation.min(0.84);
+    // overlapping layers while keeping Liquid Glass crystal-clear (not forced into frosted blur).
+    m.saturation = m.saturation.min(0.46);
     m.light_spill = 0.0;
     m.dispersion = 0.0;
     m.shadow_tint = 0.0;
-    m.blur = m.blur.max(22.0);
     if ctx.theme.regular.refraction <= 0.05 {
+        m.blur = m.blur.max(16.0);
         m.refraction = 0.0;
         m.outer_refraction = 0.0;
         m.depth = 0.0;
@@ -684,6 +684,17 @@ fn flow(
         m.edge_sides = 0.0;
         m.rim = m.rim.min(0.22);
         m.rim_base = 0.65;
+    } else {
+        let base_veil = if ctx.theme.dark {
+            Color::rgba(0.025, 0.030, 0.044, 0.34)
+        } else {
+            Color::rgba(0.97, 0.98, 1.0, 0.34)
+        };
+        m.tint = Some(match m.tint {
+            Some(prev) => prev.lerp(base_veil, 0.5).alpha(prev.a.max(base_veil.a)),
+            None => base_veil,
+        });
+        m.tint_follow = 0.35;
     }
     let mut g = Glass::new(shape, corner, m).presence(presence);
     if let Some(own) = beside {

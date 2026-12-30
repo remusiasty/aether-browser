@@ -333,7 +333,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
             // Light that crossed the body: from the middle, widely spread.
             let q = p - n * (max(d, 0.0) + f.half * 0.95);
             let spread_px = max(f.half * 1.6, 10.0 * G.ppp);
-            let bg = vibrance(sample_wide(mix(q, g.origin, 0.55), spread_px), 2.4);
+            let bg = vibrance(sample_wide(mix(q, g.origin, 0.55), spread_px), 1.05);
             rgb = min(bg * bg * 1.05, vec3f(1.0)) * g.shadow_tint;
         }
         under = vec4f(rgb * a, a);
@@ -439,7 +439,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
             let e = g.light_spill * (1.0 - 0.5 * g.tint.z) * exp(-depth / max(g.inner_height * 0.8, 1.0));
             if (e > 0.008) {
                 let q = p + n * (g.inner_height * 0.8 + 6.0 * G.ppp);
-                c = mix(c, vibrance(sample_wide(q, 14.0 * G.ppp), 1.5), e);
+                c = mix(c, vibrance(sample_wide(q, 14.0 * G.ppp), 1.05), e);
             }
         }
 
@@ -479,7 +479,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
         let edge = gauss(max(sd - 0.18 * G.ppp, 0.0) / max(0.40 * G.ppp, 0.7)) * (1.0 - g.edge_sides);
         if (edge > 0.01 && g.dark_edge > 0.0) {
             let q = mix(p - n * f.half, g.origin, 0.8);
-            let line_c = vibrance(sample_wide(q, max(f.half * 0.85, 6.0 * G.ppp)), 10.0) * 0.5;
+            let line_c = vibrance(sample_wide(q, max(f.half * 0.85, 6.0 * G.ppp)), 1.10) * 0.5;
             // It fades on the side away from the light.
             let by_light = 1.0 - 0.92 * smoothstep(0.1, 0.8, far);
             c = mix(c, line_c, g.dark_edge * edge * op * by_light);
@@ -495,7 +495,7 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
         let by_level = level * (line + g.inner_glow * exp(-depth / max(2.7 * G.ppp, 1.0)));
         // Only add colorful chromatic glint when Liquid Glass optical refraction/dispersion is active.
         let refract_active = clamp((abs(g.inner_amount) + abs(g.outer_amount) + g.dispersion * 40.0) * 0.25, 0.0, 1.0);
-        let colored_rim = mix(vec3f(1.0), min(vibrance(c, 1.4) * 1.5 + 0.15, vec3f(1.0)), 0.25);
+        let colored_rim = mix(vec3f(1.0), min(vibrance(c, 1.0) * 1.10 + 0.25, vec3f(1.0)), 0.12);
         let rim_rgb = mix(vec3f(1.0), colored_rim, refract_active);
         c = mix(c, rim_rgb, clamp(g.rim * by_light * (1.0 - g.edge_sides), 0.0, 1.0) * op);
         // The even light adds up with the glass and keeps its color.
