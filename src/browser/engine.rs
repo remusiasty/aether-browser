@@ -3403,6 +3403,129 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn gecko_devtools_tool_switching_works() -> Result<(), Box<dyn std::error::Error>> {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-dt-switch-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+        let ready_deadline = Instant::now() + Duration::from_secs(20);
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "dt-sw-page".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some("data:text/html,<h1>SwitchTest</h1>".to_owned()),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        let wait_page = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_page {
+            if let Ok(EngineEvent::LoadingChanged {
+                session_id,
+                is_loading: false,
+            }) = rx.try_recv()
+                && session_id == "dt-sw-page"
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        host.send(EngineCommand::OpenDevTools {
+            devtools_session_id: "dt-sw-ui".to_owned(),
+            target_session_id: "dt-sw-page".to_owned(),
+            width: 900,
+            height: 400,
+            tool_id: "inspector".to_owned(),
+            inspect_element: false,
+            dark_mode: true,
+        })?;
+        let mut loaded = false;
+        let dl = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < dl {
+            if let Ok(EngineEvent::LoadingChanged {
+                session_id,
+                is_loading: false,
+            }) = rx.try_recv()
+                && session_id == "dt-sw-ui"
+            {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(loaded, "DevTools failed to load initially");
+
+        // Switch to webconsole and netmonitor via OpenDevTools while DevTools is already open.
+        for wanted_tool in ["webconsole", "netmonitor", "storage", "dom"] {
+            host.send(EngineCommand::OpenDevTools {
+                devtools_session_id: "dt-sw-ui".to_owned(),
+                target_session_id: "dt-sw-page".to_owned(),
+                width: 900,
+                height: 400,
+                tool_id: wanted_tool.to_owned(),
+                inspect_element: false,
+                dark_mode: true,
+            })?;
+
+            let mut matched = false;
+            let sw_dl = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < sw_dl {
+                host.send(EngineCommand::ListGeckoPrefs {
+                    filter: "devtools.toolbox.selectedTool".to_owned(),
+                })?;
+                std::thread::sleep(Duration::from_millis(80));
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        EngineEvent::EngineError { message } => {
+                            return Err(
+                                format!("DevTools error on {wanted_tool}: {message}").into()
+                            );
+                        }
+                        EngineEvent::GeckoPrefsList { prefs }
+                            if prefs.iter().any(|p| {
+                                p.name == "devtools.toolbox.selectedTool"
+                                    && p.value_json.contains(wanted_tool)
+                            }) =>
+                        {
+                            matched = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if matched {
+                    break;
+                }
+            }
+            assert!(
+                matched,
+                "DevTools failed to switch active tool to {wanted_tool}"
+            );
+        }
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "local performance benchmark"]

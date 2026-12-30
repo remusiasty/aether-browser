@@ -666,8 +666,8 @@ fn flow(
         _ => (ctx.theme.regular.lerp(&ctx.theme.thick, k), None, None),
     };
     // Prevent Order::Popup menus/popouts over Sidebar or Top Bar glass from oversaturating
-    // overlapping layers while keeping Liquid Glass crystal-clear (not forced into frosted blur).
-    m.saturation = m.saturation.min(0.46);
+    // overlapping layers while keeping Liquid Glass readable over bright/dense areas.
+    m.saturation = m.saturation.min(0.40);
     m.light_spill = 0.0;
     m.dispersion = 0.0;
     m.shadow_tint = 0.0;
@@ -686,9 +686,9 @@ fn flow(
         m.rim_base = 0.65;
     } else {
         let base_veil = if ctx.theme.dark {
-            Color::rgba(0.025, 0.030, 0.044, 0.34)
+            Color::rgba(0.020, 0.024, 0.036, 0.44)
         } else {
-            Color::rgba(0.97, 0.98, 1.0, 0.34)
+            Color::rgba(0.97, 0.98, 1.0, 0.42)
         };
         m.tint = Some(match m.tint {
             Some(prev) => prev.lerp(base_veil, 0.5).alpha(prev.a.max(base_veil.a)),

@@ -514,6 +514,7 @@ function handleCommand(cmd) {
           );
           payload.data = JSON.stringify({
             session_id: devSid,
+            browser_id: browserId,
             toolbox_url: toolboxUrl,
             width: w,
             height: h,
@@ -531,9 +532,11 @@ function handleCommand(cmd) {
           sessions.set(devSid, entry);
         } else {
           const existingDev = sessions.get(devSid);
-          if (existingDev?.controller?.handleCommand) {
-            existingDev.controller.handleCommand({ cmd: "select_tool", tool_id: toolId });
-          } else {
+          const handled = existingDev?.controller?.handleCommand?.({
+            cmd: "select_tool",
+            tool_id: toolId,
+          });
+          if (handled !== true) {
             selectDevToolsToolOrNode(browserId, toolId, null);
           }
         }
@@ -1397,6 +1400,10 @@ function ensureDevToolsRegistered(darkMode) {
         "devtools.netmonitor.panes-network-details-height": 450,
         "devtools.netmonitor.panes-search-width": 550,
         "devtools.netmonitor.panes-search-height": 450,
+        "devtools.styleeditor.enabled": true,
+        "devtools.netmonitor.enabled": true,
+        "devtools.storage.enabled": true,
+        "devtools.application.enabled": true,
         "devtools.memory.enabled": true,
         "devtools.performance.enabled": true,
         "devtools.dom.enabled": true,

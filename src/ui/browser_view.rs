@@ -1728,4 +1728,99 @@ mod tests {
         assert!((full_right.bar_rect.min.x - full_right.page_rect.max.x - 6.0).abs() < 0.01);
         assert!((full_right.dev_rect.min.y - full_right.bar_rect.max.y - 6.0).abs() < 0.01);
     }
+
+    #[test]
+    fn devtools_glass_bar_clicks_switch_tools_docked_bottom_and_right() -> anyhow::Result<()> {
+        use rust_glass::accessibility::Role;
+        use rust_glass::input::Event;
+
+        for dock_right in [false, true] {
+            let mut ctx = Context::new();
+            ctx.set_accessibility(true);
+            let total = rect(20.0, 60.0, 1200.0, 760.0);
+            let mut dev = DevToolsPaneState {
+                open: true,
+                target_session_id: "tab-1".to_owned(),
+                devtools_session_id: "devtools-tab-1".to_owned(),
+                tool_id: "inspector".to_owned(),
+                dock_right,
+                split_ratio: 0.40,
+            };
+            let layout = compute_devtools_split(total, dock_right, dev.split_ratio, 1.0);
+            let mut cache = SessionImageCache::default();
+            #[cfg(target_os = "windows")]
+            let mut dxgi = DxgiFrameImporter::default();
+            let mut t = 0.1;
+
+            let step = |c: &mut Context,
+                        d: &mut DevToolsPaneState,
+                        img_cache: &mut SessionImageCache,
+                        #[cfg(target_os = "windows")] dx: &mut DxgiFrameImporter,
+                        tm: f64,
+                        evs: &[Event]|
+             -> Vec<AppCommand> {
+                c.begin_frame(vec2(1280.0, 860.0), 1.0, tm, evs);
+                let (_, app_cmds) = render_devtools_pane(
+                    c,
+                    total,
+                    d,
+                    &layout,
+                    None,
+                    false,
+                    &[],
+                    img_cache,
+                    #[cfg(target_os = "windows")]
+                    dx,
+                );
+                c.end_frame();
+                app_cmds
+            };
+
+            for _ in 0..4 {
+                t += 0.016;
+                let _ = step(
+                    &mut ctx,
+                    &mut dev,
+                    &mut cache,
+                    #[cfg(target_os = "windows")]
+                    &mut dxgi,
+                    t,
+                    &[],
+                );
+            }
+
+            let Some(console_r) = ctx
+                .access_nodes()
+                .iter()
+                .find(|n| matches!(n.role, Role::Tab) && n.label == "Console")
+                .map(|n| n.rect)
+            else {
+                anyhow::bail!("Console segment missing (dock_right={dock_right})");
+            };
+
+            for evs in [
+                vec![Event::PointerMoved(console_r.center()), Event::PointerDown],
+                vec![Event::PointerUp],
+            ] {
+                t += 0.016;
+                let cmds = step(
+                    &mut ctx,
+                    &mut dev,
+                    &mut cache,
+                    #[cfg(target_os = "windows")]
+                    &mut dxgi,
+                    t,
+                    &evs,
+                );
+                if let Some(AppCommand::OpenDevTools { tool_id, .. }) = cmds.first() {
+                    dev.tool_id = tool_id.clone();
+                }
+            }
+            assert_eq!(
+                dev.tool_id, "webconsole",
+                "Clicking Console on DevTools bar must switch tool_id (dock_right={dock_right})"
+            );
+        }
+        Ok(())
+    }
 }

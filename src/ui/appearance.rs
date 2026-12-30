@@ -680,9 +680,8 @@ pub fn sync_theme_to_glass(
 
     ctx.theme.glass_tint = (0.14 + tint * 0.56 + opacity * 0.24).clamp(0.14, 0.92);
 
-    // At 0% Frosted -> pure Liquid Glass crystal clarity (~0.5px blur, vivid edge refraction).
-    // At 100% Frosted -> heavy matte frosted diffusion (~24px blur).
-    let blur_px = 0.5 + frosted * frosted * 23.5;
+    // Crystal (~1.3px) -> Liquid (~3.5-4.2px, softens colliding text while keeping live liquid refraction) -> Frosted (~17-24px).
+    let blur_px = 0.8 + frosted * 14.0 + frosted * frosted * 9.2;
     let refraction_px = 14.0 + edge_refract * 20.0 * (1.0 - frosted * 0.35);
     let depth_px = 11.0 + edge_refract * 14.0;
     let rim_strength = if specular_refraction {
@@ -691,39 +690,41 @@ pub fn sync_theme_to_glass(
         0.18 + edge_refract * 0.24
     };
     let dispersion = if specular_refraction {
-        0.04 + edge_refract * 0.09 * (1.0 - frosted * 0.5)
+        0.04 + edge_refract * 0.08 * (1.0 - frosted * 0.5)
     } else {
         0.0
     };
 
-    let lo_dark = (0.06 + opacity * 0.12).clamp(0.06, 0.30);
-    let hi_dark = (0.48 + opacity * 0.24).clamp(0.48, 0.74);
+    // Keep dark Liquid Glass legible even when floating directly over bright white web pages.
+    let lo_dark = (0.045 + opacity * 0.08).clamp(0.045, 0.22);
+    let hi_dark = (0.20 + opacity * 0.14).clamp(0.20, 0.36);
+    let lo_light = (0.70 - opacity * 0.06).clamp(0.56, 0.78);
     let base_tint = if dark {
         Some(Color::rgba(
-            0.025,
-            0.030,
-            0.044,
-            (0.14 + opacity * 0.22 + tint * 0.14).clamp(0.12, 0.48),
+            0.020,
+            0.024,
+            0.036,
+            (0.24 + opacity * 0.26 + tint * 0.16).clamp(0.22, 0.62),
         ))
     } else {
         Some(Color::rgba(
             0.97,
             0.98,
             1.0,
-            (0.12 + opacity * 0.18 + tint * 0.12).clamp(0.10, 0.44),
+            (0.20 + opacity * 0.22 + tint * 0.14).clamp(0.18, 0.56),
         ))
     };
-    let reg_sat = (0.56 - frosted * 0.14).clamp(0.38, 0.60);
-    let thick_sat = (0.48 - frosted * 0.14).clamp(0.34, 0.52);
+    let reg_sat = (0.34 - frosted * 0.08).clamp(0.24, 0.38);
+    let thick_sat = (0.28 - frosted * 0.08).clamp(0.20, 0.32);
     ctx.theme.regular = Material {
         refraction: refraction_px * 0.85,
         depth: depth_px * 0.85,
         outer_refraction: 2.2 + edge_refract * 2.0,
         outer_depth: 3.6,
         dispersion,
-        blur: blur_px * 0.65,
+        blur: blur_px * 0.72,
         dark_range: (lo_dark, hi_dark),
-        light_range: (0.48, 0.992),
+        light_range: (lo_light, 0.992),
         rim: rim_strength * 0.85,
         rim_base: 0.36,
         dark_edge: 0.24,
@@ -732,7 +733,7 @@ pub fn sync_theme_to_glass(
         light_spill: 0.0,
         inner_glow: 0.12 + edge_refract * 0.14,
         tint: base_tint,
-        tint_follow: 0.40,
+        tint_follow: 0.45,
         shadow_tint: 0.0,
         ..Material::REGULAR
     };
@@ -743,10 +744,10 @@ pub fn sync_theme_to_glass(
         outer_refraction: 2.0 + edge_refract * 2.0,
         outer_depth: 3.8,
         dispersion,
-        blur: blur_px,
+        blur: (blur_px * 1.15).max(blur_px),
         saturation: thick_sat,
         dark_range: (lo_dark, hi_dark),
-        light_range: (0.50, 0.992),
+        light_range: (lo_light, 0.992),
         rim: rim_strength,
         rim_base: 0.38,
         dark_edge: 0.24,
@@ -771,7 +772,7 @@ pub fn sync_theme_to_glass(
             0.0
         },
         blur: 0.5 + frosted * 2.0,
-        saturation: 0.56,
+        saturation: 0.42,
         rim: (0.70 + edge_refract * 0.26).clamp(0.5, 0.96),
         rim_base: 0.34,
         light_spill: 0.0,
@@ -1119,13 +1120,13 @@ mod tests {
         let liquid = GlassSettings::default();
         sync_theme_to_glass(&mut ctx, AppearanceMode::Glass, &liquid, true);
         assert!(
-            ctx.theme.thick.blur < 3.0 && ctx.theme.thick.refraction >= 14.0,
-            "AppleLiquid preset must stay crystal-clear refractive glass (blur={}, refrac={})",
+            ctx.theme.thick.blur < 6.0 && ctx.theme.thick.refraction >= 14.0,
+            "AppleLiquid preset must stay clear refractive glass (blur={}, refrac={})",
             ctx.theme.thick.blur,
             ctx.theme.thick.refraction
         );
         assert!(
-            ctx.theme.thick.saturation <= 0.62 && ctx.theme.regular.saturation <= 0.68,
+            ctx.theme.thick.saturation <= 0.48 && ctx.theme.regular.saturation <= 0.54,
             "AppleLiquid preset must suppress color oversaturation (thick={}, reg={})",
             ctx.theme.thick.saturation,
             ctx.theme.regular.saturation
@@ -1181,9 +1182,15 @@ mod tests {
                     0.0,
                     Color::rgb(0.88, 0.22, 0.16),
                 );
+                // Crisp white button inside Sidebar region (like a bright webpage pill) to verify white text contrast!
+                bg.fill(
+                    Rect::from_min_size(vec2(16.0, 204.0), vec2(170.0, 32.0)),
+                    0.0,
+                    Color::WHITE,
+                );
                 // Crisp vertical stripe inside Sidebar region to test Liquid clarity vs Frosted blur
                 bg.fill(
-                    Rect::from_min_size(vec2(90.0, 0.0), vec2(22.0, 260.0)),
+                    Rect::from_min_size(vec2(90.0, 0.0), vec2(22.0, 200.0)),
                     0.0,
                     Color::rgb(0.95, 0.85, 0.20),
                 );
@@ -1228,16 +1235,17 @@ mod tests {
         host.settle(&mut liq, 1.0);
         let px_liq = host.pixels().to_vec();
         let sb_blue = px_at(&px_liq, 50, 170);
-        let sb_red = px_at(&px_liq, 175, 190);
+        let sb_red = px_at(&px_liq, 175, 180);
+        let sb_over_white = px_at(&px_liq, 50, 220);
         let pop_blue = px_at(&px_liq, 125, 72);
         let pop_red = px_at(&px_liq, 175, 72);
-        // Sample inside and just outside the sharp yellow stripe (x=90..112) inside Sidebar (y=190)
-        let liq_stripe_in = px_at(&px_liq, 101, 190);
-        let liq_stripe_out = px_at(&px_liq, 55, 190);
+        // Sample inside and just outside the sharp yellow stripe (x=90..112) inside Sidebar (y=150)
+        let liq_stripe_in = px_at(&px_liq, 101, 150);
+        let liq_stripe_out = px_at(&px_liq, 55, 150);
         let liq_edge_contrast = (i32::from(liq_stripe_in[0]) - i32::from(liq_stripe_out[0])).abs();
 
         eprintln!(
-            "LIQUID GPU: sb_blue={sb_blue:?}(s={:.2}) sb_red={sb_red:?}(s={:.2}) pop_blue={pop_blue:?}(s={:.2}) pop_red={pop_red:?}(s={:.2}) stripe_contrast={liq_edge_contrast}",
+            "LIQUID GPU: sb_blue={sb_blue:?}(s={:.2}) sb_red={sb_red:?}(s={:.2}) sb_over_white={sb_over_white:?} pop_blue={pop_blue:?}(s={:.2}) pop_red={pop_red:?}(s={:.2}) stripe_contrast={liq_edge_contrast}",
             hsv_sat(sb_blue),
             hsv_sat(sb_red),
             hsv_sat(pop_blue),
@@ -1245,11 +1253,20 @@ mod tests {
         );
 
         assert!(
-            hsv_sat(sb_blue) <= 0.60 && hsv_sat(sb_red) <= 0.55,
+            sb_over_white[0] <= 78 && sb_over_white[1] <= 78 && sb_over_white[2] <= 84,
+            "Dark Liquid Glass Sidebar over pure white webpage must stay dark enough for crisp white text (got {sb_over_white:?})"
+        );
+        let max_chroma = |rgb: [u8; 3]| -> f32 {
+            let mx = f32::from(rgb[0].max(rgb[1]).max(rgb[2]));
+            let mn = f32::from(rgb[0].min(rgb[1]).min(rgb[2]));
+            (mx - mn) / 255.0
+        };
+        assert!(
+            max_chroma(sb_blue) <= 0.18 && max_chroma(sb_red) <= 0.18,
             "Liquid Glass Sidebar must not oversaturate vivid wallpaper (blue={sb_blue:?}, red={sb_red:?})"
         );
         assert!(
-            hsv_sat(pop_blue) <= 0.45 && hsv_sat(pop_red) <= 0.45,
+            hsv_sat(pop_blue) <= 0.40 && hsv_sat(pop_red) <= 0.40,
             "Overlapping Popup over Liquid Glass Sidebar must stay desaturated/clean (blue={pop_blue:?}, red={pop_red:?})"
         );
 
@@ -1259,14 +1276,14 @@ mod tests {
         let mut fr = GlassScene { glass: fr_cfg };
         host.settle(&mut fr, 1.0);
         let px_fr = host.pixels().to_vec();
-        let fr_stripe_in = px_at(&px_fr, 101, 190);
-        let fr_stripe_out = px_at(&px_fr, 55, 190);
+        let fr_stripe_in = px_at(&px_fr, 101, 150);
+        let fr_stripe_out = px_at(&px_fr, 55, 150);
         let fr_edge_contrast = (i32::from(fr_stripe_in[0]) - i32::from(fr_stripe_out[0])).abs();
         eprintln!(
             "FROSTED GPU: stripe_in={fr_stripe_in:?} stripe_out={fr_stripe_out:?} stripe_contrast={fr_edge_contrast}"
         );
         assert!(
-            liq_edge_contrast > fr_edge_contrast + 15,
+            liq_edge_contrast > fr_edge_contrast + 8,
             "Liquid preset Sidebar must be noticeably clearer (less blurred) than Frosted preset ({liq_edge_contrast} vs {fr_edge_contrast})"
         );
     }

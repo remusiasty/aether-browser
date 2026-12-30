@@ -274,16 +274,28 @@ window.addEventListener(
     };
 
     const tryFindToolbox = () => {
-      if (cachedToolbox) {
+      if (cachedToolbox && !cachedToolbox._destroyed) {
         return cachedToolbox;
       }
+      cachedToolbox = null;
       try {
         const { gDevTools } = ChromeUtils.importESModule(
           "resource://devtools/shared/loader/Loader.sys.mjs"
         ).require("devtools/client/framework/devtools");
-        const toolboxes = Array.from(gDevTools._toolboxes?.values?.() || []);
+        const toolboxes = Array.from(
+          (typeof gDevTools.getToolboxes === "function" ? gDevTools.getToolboxes() : null) ||
+            gDevTools._toolboxes?.values?.() ||
+            []
+        );
+        const bid = init.browser_id;
         const mine = toolboxes.find(
-          (tb) => tb?.win === browser.contentWindow || tb?.doc === browser.contentDocument
+          (tb) =>
+            tb?.win === browser.contentWindow ||
+            tb?.doc === browser.contentDocument ||
+            (bid != null &&
+              String(tb?.doc?.location?.href || tb?.win?.location?.href || "").includes(
+                `id=${bid}`
+              ))
         );
         if (mine) {
           cachedToolbox = mine;
@@ -420,12 +432,13 @@ window.addEventListener(
           case "select_tool": {
             const tb = tryFindToolbox();
             const wanted = String(subCmd.tool_id || "inspector");
-            if (tb?.selectTool) {
+            if (tb?.selectTool && tb.isReady) {
               try {
-                tb.selectTool(wanted, "aether_command");
+                Promise.resolve(tb.selectTool(wanted, "aether_command")).catch(() => {});
+                return true;
               } catch (e) {}
             }
-            break;
+            return false;
           }
           case "set_active":
           case "set_focus":

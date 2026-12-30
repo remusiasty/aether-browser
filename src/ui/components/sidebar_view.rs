@@ -2432,20 +2432,22 @@ fn render_tab_row(
         })
         .flatten();
 
+    let dark = ui.surface.darkness() > 0.5;
     let bg = if is_active {
-        accent.alpha(if ui.surface.darkness() > 0.5 {
-            0.24
-        } else {
-            0.16
-        })
+        accent.alpha(if dark { 0.24 } else { 0.16 })
     } else if hovered {
         ui.surface.strong_fill_color()
     } else if tab.suspended {
-        ui.surface.fill_color().alpha(0.55)
+        if dark {
+            Color::white(0.035)
+        } else {
+            Color::black(0.025)
+        }
+    } else if dark {
+        Color::white(0.06)
     } else {
-        ui.surface.fill_color()
+        Color::black(0.045)
     };
-    let dark = ui.surface.darkness() > 0.5;
     let border = if is_active {
         if dark {
             Color::white(0.34)
@@ -2555,7 +2557,7 @@ fn render_tab_row(
             } else if tab.suspended {
                 muted_color.alpha(0.65)
             } else {
-                muted_color
+                text_color.alpha(0.92)
             },
         );
 
