@@ -246,9 +246,9 @@ impl Widget for Button<'_> {
                 let is_dark = ui.surface.darkness() > 0.5;
                 let base = fill.unwrap_or_else(|| {
                     if is_dark {
-                        Color::white(0.075)
+                        Color::rgba(0.035, 0.045, 0.070, 0.38)
                     } else {
-                        Color::black(0.045)
+                        Color::rgba(0.97, 0.98, 1.0, 0.48)
                     }
                 });
                 let rim = if let Some(bg_fill) = fill {

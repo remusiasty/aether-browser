@@ -1366,7 +1366,17 @@ pub fn render_top_tab_strip(
                             let dark = ui.surface.darkness() > 0.5;
                             let accent = ui.ctx.theme.accent.ensure_contrast_on(dark);
                             let fill = if is_active {
-                                accent.alpha(if dark { 0.28 } else { 0.18 })
+                                if dark && ui.surface.is_glass() {
+                                    Color::rgba(0.04, 0.06, 0.10, 0.52).lerp(accent, 0.30)
+                                } else {
+                                    accent.alpha(if dark { 0.28 } else { 0.18 })
+                                }
+                            } else if dark && ui.surface.is_glass() {
+                                if resp.hovered {
+                                    Color::rgba(0.07, 0.09, 0.14, 0.56)
+                                } else {
+                                    Color::rgba(0.035, 0.045, 0.07, 0.42)
+                                }
                             } else if resp.hovered {
                                 ui.surface.strong_fill_color()
                             } else {
@@ -1679,7 +1689,19 @@ pub fn render_top_tab_strip(
                             let text_col = ui.surface.text_color();
                             let muted = ui.surface.secondary_color();
                             let fill = if is_active {
-                                accent.alpha(if dark { 0.24 } else { 0.16 })
+                                if dark && ui.surface.is_glass() {
+                                    Color::rgba(0.04, 0.06, 0.10, 0.52).lerp(accent, 0.28)
+                                } else {
+                                    accent.alpha(if dark { 0.24 } else { 0.16 })
+                                }
+                            } else if dark && ui.surface.is_glass() {
+                                if hovered {
+                                    Color::rgba(0.07, 0.09, 0.14, 0.56)
+                                } else if tab.suspended {
+                                    Color::rgba(0.035, 0.045, 0.07, 0.26)
+                                } else {
+                                    Color::rgba(0.035, 0.045, 0.07, 0.38)
+                                }
                             } else if hovered {
                                 ui.surface.strong_fill_color()
                             } else if tab.suspended {

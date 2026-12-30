@@ -78,6 +78,34 @@ pub struct SidebarOutput {
     pub downloads_tab_rect: Option<Rect>,
 }
 
+fn glass_pill_bg(ui: &Ui, hovered: bool, suspended: bool) -> Color {
+    let dark = ui.surface.darkness() > 0.5;
+    if !ui.surface.is_glass() {
+        return if hovered {
+            ui.surface.strong_fill_color()
+        } else if suspended {
+            ui.surface.fill_color().alpha(0.55)
+        } else {
+            ui.surface.fill_color()
+        };
+    }
+    if dark {
+        if hovered {
+            Color::rgba(0.07, 0.09, 0.14, 0.56)
+        } else if suspended {
+            Color::rgba(0.035, 0.045, 0.07, 0.28)
+        } else {
+            Color::rgba(0.035, 0.045, 0.07, 0.44)
+        }
+    } else if hovered {
+        Color::rgba(0.97, 0.98, 1.0, 0.72)
+    } else if suspended {
+        Color::rgba(0.96, 0.97, 0.99, 0.36)
+    } else {
+        Color::rgba(0.96, 0.97, 0.99, 0.54)
+    }
+}
+
 /// Renders the modular floating vertical Aether sidebar overlapping page content safely.
 pub fn render_sidebar(
     ctx: &mut Context,
@@ -1543,11 +1571,13 @@ fn render_tabs_section(ui: &mut Ui, props: &SidebarProps<'_>, output: &mut Sideb
                 let dark = ui.surface.darkness() > 0.5;
                 let accent = ui.ctx.theme.accent.ensure_contrast_on(dark);
                 let fill = if is_active {
-                    accent.alpha(if dark { 0.28 } else { 0.18 })
-                } else if resp.hovered {
-                    ui.surface.strong_fill_color()
+                    if dark && ui.surface.is_glass() {
+                        Color::rgba(0.04, 0.06, 0.10, 0.52).lerp(accent, 0.30)
+                    } else {
+                        accent.alpha(if dark { 0.28 } else { 0.18 })
+                    }
                 } else {
-                    ui.surface.fill_color()
+                    glass_pill_bg(ui, resp.hovered, false)
                 };
                 let border = if is_active {
                     accent.alpha(0.75)
@@ -2434,19 +2464,13 @@ fn render_tab_row(
 
     let dark = ui.surface.darkness() > 0.5;
     let bg = if is_active {
-        accent.alpha(if dark { 0.24 } else { 0.16 })
-    } else if hovered {
-        ui.surface.strong_fill_color()
-    } else if tab.suspended {
-        if dark {
-            Color::white(0.035)
+        if dark && ui.surface.is_glass() {
+            Color::rgba(0.04, 0.06, 0.10, 0.52).lerp(accent, 0.28)
         } else {
-            Color::black(0.025)
+            accent.alpha(if dark { 0.24 } else { 0.16 })
         }
-    } else if dark {
-        Color::white(0.06)
     } else {
-        Color::black(0.045)
+        glass_pill_bg(ui, hovered, tab.suspended)
     };
     let border = if is_active {
         if dark {
@@ -2552,12 +2576,10 @@ fn render_tab_row(
                 row_rect.center().y - title_layout.size.y * 0.5,
             ),
             &title_layout,
-            if is_active {
-                text_color
-            } else if tab.suspended {
-                muted_color.alpha(0.65)
+            if tab.suspended {
+                text_color.alpha(0.60)
             } else {
-                text_color.alpha(0.92)
+                text_color
             },
         );
 
@@ -3216,11 +3238,13 @@ fn render_panels_section(
                 let text_color = ui.surface.text_color();
                 let muted_color = ui.surface.secondary_color();
                 let fill = if active {
-                    accent.alpha(0.22)
-                } else if body_resp.hovered || rm_resp.hovered {
-                    ui.surface.strong_fill_color()
+                    if dark && ui.surface.is_glass() {
+                        Color::rgba(0.04, 0.06, 0.10, 0.52).lerp(accent, 0.28)
+                    } else {
+                        accent.alpha(0.22)
+                    }
                 } else {
-                    ui.surface.fill_color()
+                    glass_pill_bg(ui, body_resp.hovered || rm_resp.hovered, false)
                 };
                 let border = if active {
                     accent.alpha(0.65)
@@ -3398,11 +3422,7 @@ fn list_item_card(
     let dark = ui.surface.darkness() > 0.5;
     let text_color = ui.surface.text_color();
     let muted_color = ui.surface.secondary_color();
-    let fill = if resp.hovered {
-        ui.surface.strong_fill_color()
-    } else {
-        ui.surface.fill_color()
-    };
+    let fill = glass_pill_bg(ui, resp.hovered, false);
     let border = if resp.hovered {
         text_color.alpha(0.28)
     } else {

@@ -532,8 +532,13 @@ impl Widget for TextEdit<'_> {
         let mut s = ui.surface;
         // A frameless field draws no box: the glass around it is the caller's.
         if self.frame && ui.surface.is_glass() {
-            let c = s.fill_color();
-            ui.painter().fill(r.rect, corner, c.fade(1.0 + 0.4 * hov));
+            let dark_glass = ui.surface.darkness() > 0.5;
+            let c = if dark_glass {
+                Color::rgba(0.035, 0.045, 0.070, 0.42 + 0.14 * hov)
+            } else {
+                Color::rgba(0.97, 0.98, 1.0, 0.52 + 0.14 * hov)
+            };
+            ui.painter().fill(r.rect, corner, c);
         } else if self.frame {
             let mut m = ui.ctx.theme.regular;
             m.blur = m.blur.max(4.0);
