@@ -7,6 +7,14 @@ this.menusInternal = class extends ExtensionAPIPersistent {
   #items = new Map();
   #nextId = 1;
 
+  onStartup() {
+    // Required because ext-aether.json declares "events": ["startup"] for menusInternal.
+  }
+
+  onShutdown() {
+    this.#items.clear();
+  }
+
   PERSISTENT_EVENTS = {
     onClicked: ({ fire }) => {
       const listener = (_ev, info, tab) => fire.async(info, tab);

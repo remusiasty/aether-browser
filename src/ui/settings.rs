@@ -546,14 +546,14 @@ pub fn render_internal_settings_page(
                         );
                     }
 
-                    if active_cat == CAT_EXTENSIONS
-                        || (searching
-                            && ("mozilla gecko extension xpi addon unpacked amo pin"
+                    if (active_cat == CAT_EXTENSIONS || active_cat == CAT_ALL)
+                        && (!searching
+                            || "mozilla gecko extension xpi addon unpacked amo pin"
                                 .contains(&q)
-                                || props.state.extensions.iter().any(|e| {
-                                    e.name.to_ascii_lowercase().contains(&q)
-                                        || e.id.to_ascii_lowercase().contains(&q)
-                                })))
+                            || props.state.extensions.iter().any(|e| {
+                                e.name.to_ascii_lowercase().contains(&q)
+                                    || e.id.to_ascii_lowercase().contains(&q)
+                            }))
                     {
                         if pending_anchor == Some(SettingsAnchor::Extensions) {
                             target_scroll_y = Some((ui.cursor.y - scroll_origin_y).max(0.0));
@@ -2637,42 +2637,88 @@ fn render_extensions_section(
         let is_pinned = state.config.pinned_extensions.iter().any(|p| p == &ext.id);
         glass_card(ui, props.glass_active, |ui| {
             ui.spacing = 6.0;
-            ui.horizontal(|ui| {
-                let mut en = ext.enabled;
-                let badge = ui.allocate(Vec2::splat(30.0));
-                let dark = ui.surface.darkness() > 0.5;
-                let col = if en {
-                    ui.ctx.theme.accent.ensure_contrast_on(dark)
-                } else {
-                    ui.surface.secondary_color()
-                };
-                {
-                    let mut p = ui.painter();
-                    p.fill(badge, Corner::Radius(8.0), col.alpha(0.20));
-                    p.stroke(badge, Corner::Radius(8.0), 1.0, col.alpha(0.55));
-                    p.icon(badge.center(), 15.0, Icon::Grid, col);
-                }
-                ui.scope(|ui| {
-                    ui.spacing = 2.0;
-                    ui.strong(&format!("{}  v{}", ext.name, ext.version));
-                    ui.caption(&format!(
-                        "{} • {}",
-                        ext.id,
-                        if ext.temporarily_installed {
-                            "Unpacked (Session)"
+            let mut en = ext.enabled;
+            let row_w = ui.available_width().max(260.0);
+            let tgl_w = 60.0;
+            let gap = 10.0;
+            let row_h = 40.0;
+            let row_r = ui.allocate(vec2(row_w, row_h));
+            let info_r = Rect::from_min_size(
+                row_r.min,
+                vec2((row_r.width() - tgl_w - gap).max(140.0), row_h),
+            );
+            let tgl_r = Rect::from_min_size(
+                vec2(row_r.max.x - tgl_w, row_r.min.y + (row_h - 31.0) * 0.5),
+                vec2(tgl_w, 31.0),
+            );
+
+            ui.in_rect(
+                Id::new(("aether-ext-info", ext.id.as_str())),
+                info_r,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing = 8.0;
+                        let badge = ui.allocate(Vec2::splat(30.0));
+                        let dark = ui.surface.darkness() > 0.5;
+                        let col = if en {
+                            Color::GREEN.ensure_contrast_on(dark)
                         } else {
-                            "XPI (Profile Installed)"
+                            ui.surface.secondary_color()
+                        };
+                        {
+                            let mut p = ui.painter();
+                            p.fill(badge, Corner::Radius(8.0), col.alpha(0.20));
+                            p.stroke(badge, Corner::Radius(8.0), 1.0, col.alpha(0.55));
+                            p.icon(badge.center(), 15.0, Icon::Grid, col);
                         }
-                    ));
-                });
-                ui.spacer();
+                        ui.scope(|ui| {
+                            ui.spacing = 2.0;
+                            ui.strong(&format!("{}  v{}", ext.name, ext.version));
+                            ui.caption(&format!(
+                                "{} • {}",
+                                ext.id,
+                                if ext.temporarily_installed {
+                                    "Unpacked (Session)"
+                                } else {
+                                    "XPI (Profile Installed)"
+                                }
+                            ));
+                        });
+                    });
+                },
+            );
+            ui.in_rect(
+                Id::new(("aether-ext-tgl-wrap", ext.id.as_str())),
+                tgl_r,
+                |ui| {
+                    if ui
+                        .add(
+                            Toggle::new(&mut en)
+                                .id(Id::new(("aether-ext-tgl", ext.id.as_str())))
+                                .label(""),
+                        )
+                        .changed()
+                    {
+                        output.commands.push(AppCommand::SetExtensionEnabled {
+                            id: ext.id.clone(),
+                            enabled: en,
+                        });
+                    }
+                },
+            );
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
                 if ui
                     .add(
-                        Button::new(if is_pinned { "Pinned" } else { "Pin" })
-                            .icon(Icon::Pin)
-                            .small()
-                            .selected(is_pinned)
-                            .static_press(),
+                        Button::new(if is_pinned {
+                            "Pinned"
+                        } else {
+                            "Pin to Sidebar"
+                        })
+                        .icon(Icon::Pin)
+                        .small()
+                        .selected(is_pinned)
+                        .static_press(),
                     )
                     .clicked
                 {
@@ -2680,7 +2726,7 @@ fn render_extensions_section(
                         .commands
                         .push(AppCommand::ToggleExtensionPinned { id: ext.id.clone() });
                 }
-                if en && ui.add(Button::new("Open").small().static_press()).clicked {
+                if ext.enabled && ui.add(Button::new("Open").small().static_press()).clicked {
                     output
                         .commands
                         .push(AppCommand::TriggerExtensionAction { id: ext.id.clone() });
@@ -2695,23 +2741,20 @@ fn render_extensions_section(
                         private_mode: false,
                     });
                 }
+                ui.spacer();
                 if ui
-                    .add(Button::icon_only(Icon::Trash).small().static_press())
+                    .add(
+                        Button::new("Remove")
+                            .icon(Icon::Trash)
+                            .small()
+                            .static_press(),
+                    )
                     .on_hover_text(ui, "Remove extension")
                     .clicked
                 {
                     output
                         .commands
                         .push(AppCommand::UninstallExtension { id: ext.id.clone() });
-                }
-                if ui
-                    .add(Toggle::new(&mut en).id(Id::new(("aether-ext-tgl", ext.id.as_str()))))
-                    .changed()
-                {
-                    output.commands.push(AppCommand::SetExtensionEnabled {
-                        id: ext.id.clone(),
-                        enabled: en,
-                    });
                 }
             });
             if !ext.description.is_empty() {
@@ -4013,6 +4056,79 @@ mod tests {
         assert_eq!(
             sel, 0,
             "Clicking Tabs with 7px drift must select Tabs (0), got {sel} (dl_center={dl_center:?})"
+        );
+
+        // 6. Extensions appear in CAT_ALL and long AMO GUIDs still keep Toggle inside viewport & clickable!
+        state.extensions = vec![crate::browser::ExtensionInfo {
+            id: "{b9db16a4-6edc-47ec-a1f4-b86292ed211d}".to_owned(),
+            name: "Video DownloadHelper".to_owned(),
+            version: "9.5.0.2".to_owned(),
+            description: "Download web videos".to_owned(),
+            enabled: false,
+            temporarily_installed: false,
+            has_popup: true,
+            options_url: String::new(),
+            homepage_url: String::new(),
+            permissions: vec!["downloads".to_owned()],
+        }];
+        ctx.set(Id::new("aether-settings-category"), CAT_ALL);
+        for _ in 0..4 {
+            let _ = run_settings_frame(&mut ctx, &state, t, &[]);
+            t += 0.016;
+        }
+        let Some(ext_tgl_r) = ctx
+            .access_nodes()
+            .iter()
+            .filter(|n| matches!(n.role, rust_glass::accessibility::Role::Switch))
+            .max_by(|a, b| a.rect.center().y.total_cmp(&b.rect.center().y))
+            .map(|n| n.rect)
+        else {
+            anyhow::bail!("missing extension switch in CAT_ALL");
+        };
+        assert!(
+            ctx.access_nodes()
+                .iter()
+                .any(|n| n.label.contains("Mozilla Add-ons Store")),
+            "Extensions card must render under All Settings"
+        );
+        assert!(
+            ext_tgl_r.max.x <= 1280.0 - 12.0,
+            "Extension toggle must never clip off right edge in CAT_ALL: {ext_tgl_r:?}"
+        );
+
+        ctx.set(Id::new("aether-settings-category"), CAT_EXTENSIONS);
+        for _ in 0..4 {
+            let _ = run_settings_frame(&mut ctx, &state, t, &[]);
+            t += 0.016;
+        }
+        let Some(ext_cat_tgl_r) = ctx
+            .access_nodes()
+            .iter()
+            .filter(|n| matches!(n.role, rust_glass::accessibility::Role::Switch))
+            .max_by(|a, b| a.rect.center().y.total_cmp(&b.rect.center().y))
+            .map(|n| n.rect)
+        else {
+            anyhow::bail!("missing extension switch in CAT_EXTENSIONS");
+        };
+        assert!(
+            ext_cat_tgl_r.max.x <= 1280.0 - 12.0 && ext_cat_tgl_r.max.y <= 900.0,
+            "Extension toggle must sit inside viewport in CAT_EXTENSIONS: {ext_cat_tgl_r:?}"
+        );
+        let ext_enable_out = click(
+            &mut ctx,
+            &state,
+            &mut t,
+            ext_cat_tgl_r.center(),
+            vec2(6.0, 0.0),
+        );
+        assert!(
+            ext_enable_out.commands.iter().any(|c| matches!(
+                c,
+                AppCommand::SetExtensionEnabled { id, enabled: true }
+                    if id == "{b9db16a4-6edc-47ec-a1f4-b86292ed211d}"
+            )),
+            "Clicking extension toggle in Settings must emit SetExtensionEnabled(true), got {:?}",
+            ext_enable_out.commands
         );
         Ok(())
     }

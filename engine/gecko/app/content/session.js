@@ -89,15 +89,17 @@ window.addEventListener(
         );
         extParent = ExtensionParent;
         extPolicy = WebExtensionPolicy.getByID(String(init.extension_id));
+        const wantRemote = Services.prefs.getBoolPref("extensions.webextensions.remote", true);
         if (extPolicy) {
           browser.setAttribute(
             "initialBrowsingContextGroupId",
             String(extPolicy.browsingContextGroupId)
           );
-          if (extPolicy.extension?.remote) {
+          const extRemote = extPolicy.extension?.remote ?? wantRemote;
+          if (extRemote) {
             isRemoteExt = true;
             browser.setAttribute("remote", "true");
-            browser.setAttribute("remoteType", extPolicy.extension.remoteType || "extension");
+            browser.setAttribute("remoteType", extPolicy.extension?.remoteType || "extension");
             browser.setAttribute("maychangeremoteness", "true");
           } else {
             isRemoteExt = false;
@@ -1195,8 +1197,12 @@ window.addEventListener(
     } else if (init.initial_url) {
       const startLoad = () => {
         try {
+          const gmExt =
+            init.is_extension_popup && init.extension_id
+              ? extParent?.GlobalManager?.getExtension?.(String(init.extension_id))
+              : null;
           const principal =
-            (init.is_extension_popup && extPolicy?.extension?.principal) ||
+            (init.is_extension_popup && (gmExt?.principal || extPolicy?.extension?.principal)) ||
             Services.scriptSecurityManager.getSystemPrincipal();
           if (init.is_extension_popup) {
             try {

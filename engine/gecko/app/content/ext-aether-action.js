@@ -131,7 +131,12 @@ this.browserAction = class extends ExtensionAPIPersistent {
       }
     } catch (e) {}
 
-    const policyExt = extId ? WebExtensionPolicy?.getByID?.(extId)?.extension : null;
+    const policyExt = extId
+      ? WebExtensionPolicy?.getByID?.(extId)?.extension ||
+        ChromeUtils.importESModule(
+          "resource://gre/modules/ExtensionParent.sys.mjs"
+        ).ExtensionParent?.GlobalManager?.getExtension?.(extId)
+      : null;
     const resolvedExt = this.extension || policyExt || liveExt;
     const liveAction = (resolvedExt && aetherBrowserActions.get(resolvedExt)?.clickDelegate) || this;
 

@@ -492,11 +492,20 @@ fn spawn_reader_thread(
 }
 
 fn spawn_stderr_logger(stderr: std::process::ChildStderr) {
+    let echo_console = std::env::var_os("AETHER_DEBUG_CONSOLE").is_some();
     std::thread::Builder::new()
         .name("gecko-stderr".to_owned())
         .spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
+                if echo_console
+                    && (line.contains("AETHER_")
+                        || line.contains("Extension")
+                        || line.contains("Conduit")
+                        || line.contains("JavaScript Error"))
+                {
+                    eprintln!("GECKO_STDERR: {line}");
+                }
                 if cfg!(debug_assertions) {
                     tracing::debug!(target: "gecko_stderr", "{line}");
                 }
@@ -3522,6 +3531,335 @@ mod tests {
         }
 
         host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn write_stored_xpi(path: &Path, entries: &[(&str, &[u8])]) -> std::io::Result<()> {
+        let mut buf = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32_ieee(data);
+            let size = data.len() as u32;
+            let name_len = name_bytes.len() as u16;
+            let offset = buf.len() as u32;
+
+            buf.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&name_len.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = buf.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        buf.extend_from_slice(&cd);
+        buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(path, buf)
+    }
+
+    #[test]
+    fn gecko_xpi_install_persist_and_enable_toggle_work() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-xpi-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+        let ext_id = "aether-xpi-test@example.org";
+        let xpi_path = profile_dir.join("aether-xpi-test.xpi");
+        let manifest = serde_json::json!({
+            "manifest_version": 2,
+            "name": "Aether XPI Persistence Test",
+            "version": "1.2.3",
+            "browser_specific_settings": {
+                "gecko": {
+                    "id": ext_id,
+                    "strict_min_version": "109.0"
+                }
+            },
+            "permissions": ["tabs", "storage", "downloads", "menus", "webRequest", "<all_urls>"],
+            "background": {
+                "scripts": ["bg.js"],
+                "persistent": false
+            },
+            "browser_action": {
+                "default_title": "XPI Action",
+                "default_popup": "popup.html"
+            }
+        });
+        let bg_js = r#"
+browser.runtime.onInstalled.addListener(() => {
+  if (browser.menus && typeof browser.menus.create === "function") {
+    browser.menus.create({ id: "aether-xpi-menu", title: "Save Media", contexts: ["all"] });
+  }
+});
+"#;
+        let popup_html = r#"<!doctype html><html><body><h3>XPI_POPUP_OK</h3><script src="popup.js"></script></body></html>"#;
+        let popup_js = r#"
+(async () => {
+  try {
+    const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+    if (tabs && tabs[0]) {
+      await browser.tabs.executeScript(tabs[0].id, {
+        code: 'document.title = "XPI_ACTION_WORKS";'
+      });
+    }
+  } catch (err) {
+    document.title = "ERR:" + String(err);
+  }
+})();
+"#;
+        std::fs::create_dir_all(&profile_dir)?;
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        write_stored_xpi(
+            &xpi_path,
+            &[
+                ("manifest.json", &manifest_bytes),
+                ("bg.js", bg_js.as_bytes()),
+                ("popup.html", popup_html.as_bytes()),
+                ("popup.js", popup_js.as_bytes()),
+            ],
+        )?;
+
+        let wait_ready = |rx: &mut mpsc::UnboundedReceiver<EngineEvent>| -> bool {
+            let dl = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < dl {
+                if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+
+        let wait_ext_state = |rx: &mut mpsc::UnboundedReceiver<EngineEvent>,
+                              want_enabled: bool|
+         -> Result<(), Box<dyn std::error::Error>> {
+            let dl = Instant::now() + Duration::from_secs(15);
+            let mut last_seen = None;
+            while Instant::now() < dl {
+                match rx.try_recv() {
+                    Ok(EngineEvent::ExtensionsUpdated { extensions }) => {
+                        if let Some(found) = extensions.iter().find(|e| e.id == ext_id) {
+                            if found.enabled == want_enabled && !found.temporarily_installed {
+                                return Ok(());
+                            }
+                            last_seen = Some(format!(
+                                "enabled={}, temp={}, popup={}",
+                                found.enabled, found.temporarily_installed, found.has_popup
+                            ));
+                        }
+                    }
+                    Ok(EngineEvent::ExtensionError { message }) => {
+                        return Err(format!("Extension error: {message}").into());
+                    }
+                    Ok(_) => {}
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+            Err(format!(
+                "Timed out waiting for XPI enabled={want_enabled}; last_seen={last_seen:?}"
+            )
+            .into())
+        };
+
+        // Session 1: Install .xpi permanently -> verify enabled -> disable -> re-enable via SetExtensionEnabled
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let mut host1 = GeckoEngineHost::spawn(&paths, tx1)?;
+        assert!(wait_ready(&mut rx1), "Session 1 Gecko Ready timeout");
+        host1.send(EngineCommand::InstallExtension {
+            path: xpi_path.to_string_lossy().into_owned(),
+        })?;
+        wait_ext_state(&mut rx1, true)?;
+
+        host1.send(EngineCommand::SetExtensionEnabled {
+            id: ext_id.to_owned(),
+            enabled: false,
+        })?;
+        wait_ext_state(&mut rx1, false)?;
+
+        host1.send(EngineCommand::SetExtensionEnabled {
+            id: ext_id.to_owned(),
+            enabled: true,
+        })?;
+        wait_ext_state(&mut rx1, true)?;
+        host1.shutdown();
+
+        // Session 2: Respawn Gecko on same profile -> verify persistent XPI loads automatically on APP_STARTUP
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let _server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut s = stream;
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><head><title>BEFORE</title></head><body><h1>Hi</h1></body></html>",
+                );
+            }
+        });
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let mut host2 = GeckoEngineHost::spawn(&paths, tx2)?;
+        assert!(wait_ready(&mut rx2), "Session 2 Gecko Ready timeout");
+        host2.send(EngineCommand::ListExtensions)?;
+        wait_ext_state(&mut rx2, true)?;
+
+        host2.send(EngineCommand::CreateSession {
+            session_id: "xpi-tab-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        host2.send(EngineCommand::SetActive {
+            session_id: "xpi-tab-1".to_owned(),
+            active: true,
+        })?;
+        let wait_tab = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_tab {
+            if let Ok(EngineEvent::LoadingChanged {
+                session_id,
+                is_loading: false,
+            }) = rx2.try_recv()
+                && session_id == "xpi-tab-1"
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        host2.send(EngineCommand::TriggerExtensionAction {
+            id: ext_id.to_owned(),
+        })?;
+        let mut popup_url = None;
+        let pop_dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < pop_dl {
+            if let Ok(EngineEvent::ExtensionPopupOpen {
+                extension_id, url, ..
+            }) = rx2.try_recv()
+                && extension_id == ext_id
+            {
+                popup_url = Some(url);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pop_url = popup_url.ok_or("Expected ExtensionPopupOpen after restart")?;
+        host2.send(EngineCommand::CreateSession {
+            session_id: "xpi-pop-1".to_owned(),
+            width: 400,
+            height: 500,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(pop_url),
+            is_extension_popup: true,
+            extension_id: Some(ext_id.to_owned()),
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        let mut action_ran = false;
+        let mut diag_events = Vec::new();
+        let act_dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < act_dl {
+            match rx2.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title }) => {
+                    diag_events.push(format!("title:{session_id}={title}"));
+                    if session_id == "xpi-tab-1" && title == "XPI_ACTION_WORKS" {
+                        action_ran = true;
+                        break;
+                    }
+                }
+                Ok(EngineEvent::ExtensionError { message }) => {
+                    diag_events.push(format!("ext_err:{message}"));
+                }
+                Ok(other) => {
+                    diag_events.push(format!("ev:{other:?}"));
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            action_ran,
+            "Persisted XPI action popup failed to interact with tab after restart; events={diag_events:?}"
+        );
+
+        host2.send(EngineCommand::UninstallExtension {
+            id: ext_id.to_owned(),
+        })?;
+        let mut uninstalled = false;
+        let un_dl = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < un_dl {
+            if let Ok(EngineEvent::ExtensionsUpdated { extensions }) = rx2.try_recv()
+                && !extensions.iter().any(|e| e.id == ext_id)
+            {
+                uninstalled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(uninstalled, "Uninstalling XPI extension must remove it");
+
+        host2.shutdown();
         let _ = std::fs::remove_dir_all(&profile_dir);
         Ok(())
     }

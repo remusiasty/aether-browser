@@ -859,3 +859,75 @@ fn a_light_tab_bar_keeps_its_outline_over_white() {
         );
     }
 }
+
+#[test]
+fn toggle_renders_vivid_green_track_when_on_over_glass_and_content() {
+    struct Scene {
+        dark: bool,
+        on: bool,
+        off: bool,
+        on_track_rect: Rect,
+        off_track_rect: Rect,
+    }
+    impl App for Scene {
+        fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+            ctx.theme.dark = self.dark;
+            ctx.clear_color = if self.dark {
+                Color::rgb(0.08, 0.10, 0.15)
+            } else {
+                Color::rgb(0.92, 0.94, 0.97)
+            };
+            // Even when theme accent is white, active toggles must remain green by default.
+            ctx.theme.accent = Color::WHITE;
+            Panel::new(
+                "toggle-card",
+                Rect::from_min_size(vec2(20.0, 20.0), vec2(280.0, 200.0)),
+            )
+            .corner(Corner::Radius(20.0))
+            .show(ctx, |ui| {
+                ui.glass_panel(ui.ctx.theme.regular, |ui| {
+                    let r1 = ui.toggle(&mut self.on, "Enabled Setting");
+                    self.on_track_rect = r1.rect;
+                    let r2 = ui.toggle(&mut self.off, "Disabled Setting");
+                    self.off_track_rect = r2.rect;
+                });
+            });
+        }
+    }
+
+    let Ok(mut host) = Headless::new(320, 240, 1.0) else {
+        return;
+    };
+    for dark in [true, false] {
+        let mut app = Scene {
+            dark,
+            on: true,
+            off: false,
+            on_track_rect: Rect::default(),
+            off_track_rect: Rect::default(),
+        };
+        host.settle(&mut app, 1.0);
+        let px = host.pixels();
+        // Sample the left side of the 60x27 ON toggle track (far left of right-resting knob)
+        let on_x = (app.on_track_rect.max.x - 50.0) as usize;
+        let on_y = app.on_track_rect.center().y as usize;
+        let on_idx = (on_y * 320 + on_x) * 4;
+        let on_rgb = [px[on_idx], px[on_idx + 1], px[on_idx + 2]];
+
+        // Sample the right side of the OFF toggle track
+        let off_x = (app.off_track_rect.max.x - 10.0) as usize;
+        let off_y = app.off_track_rect.center().y as usize;
+        let off_idx = (off_y * 320 + off_x) * 4;
+        let off_rgb = [px[off_idx], px[off_idx + 1], px[off_idx + 2]];
+
+        eprintln!("TOGGLE GPU (dark={dark}): on_rgb={on_rgb:?} off_rgb={off_rgb:?}");
+        assert!(
+            on_rgb[1] > on_rgb[0] + 40 && on_rgb[1] > on_rgb[2] + 40 && on_rgb[1] >= 140,
+            "Active toggle track must render vivid green even inside glass_panel (dark={dark}): {on_rgb:?}"
+        );
+        assert!(
+            (i32::from(off_rgb[0]) - i32::from(off_rgb[1])).abs() < 20,
+            "Inactive toggle track must stay neutral gray (dark={dark}): {off_rgb:?}"
+        );
+    }
+}

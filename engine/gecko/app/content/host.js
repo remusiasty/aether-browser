@@ -166,29 +166,67 @@ function sendEvent(obj) {
   }
 }
 
+let cachedExtensionParent = null;
+function getExtensionParent() {
+  if (!cachedExtensionParent) {
+    try {
+      ({ ExtensionParent: cachedExtensionParent } = ChromeUtils.importESModule(
+        "resource://gre/modules/ExtensionParent.sys.mjs"
+      ));
+    } catch (_e) {}
+  }
+  return cachedExtensionParent;
+}
+
+function getLiveExtension(extId) {
+  const id = String(extId || "");
+  if (!id) {
+    return null;
+  }
+  try {
+    const policy = WebExtensionPolicy?.getByID?.(id);
+    if (policy?.extension) {
+      return policy.extension;
+    }
+  } catch (_e) {}
+  try {
+    return getExtensionParent()?.GlobalManager?.getExtension?.(id) || null;
+  } catch (_e) {}
+  return null;
+}
+
 function serializeAddon(addon) {
   let hasPopup = false;
   let policyReady = false;
+  let resolvedOptions = addon.optionsURL ? String(addon.optionsURL) : "";
   try {
-    const policy = WebExtensionPolicy?.getByID?.(String(addon.id || ""));
-    const m = policy?.extension?.manifest;
-    policyReady = !!(policy?.active && m);
+    const extId = String(addon.id || "");
+    const policy = WebExtensionPolicy?.getByID?.(extId);
+    const ext = policy?.extension || getLiveExtension(extId);
+    const m = ext?.manifest;
+    policyReady = !!((policy?.active || ext?.policy?.active) && m);
     hasPopup = !!(
       m?.browser_action?.default_popup ||
       m?.action?.default_popup ||
       m?.page_action?.default_popup ||
       m?.sidebar_action?.default_panel
     );
+    if (!resolvedOptions && ext?.optionsPageProperties?.page) {
+      resolvedOptions = String(ext.optionsPageProperties.page);
+    }
   } catch (e) {}
+  const activeInManager = Boolean(
+    addon.isActive && !addon.userDisabled && !addon.appDisabled && !addon.softDisabled
+  );
   return {
     id: String(addon.id || ""),
     name: String(addon.name || addon.id || "Extension"),
     version: String(addon.version || "0.0.0"),
     description: String(addon.description || ""),
-    enabled: !!(addon.isActive && !addon.userDisabled && policyReady),
+    enabled: Boolean(activeInManager || (!addon.userDisabled && !addon.appDisabled && policyReady)),
     temporarily_installed: !!addon.temporarilyInstalled,
     has_popup: hasPopup,
-    options_url: addon.optionsURL ? String(addon.optionsURL) : "",
+    options_url: resolvedOptions,
     homepage_url: addon.homepageURL ? String(addon.homepageURL) : "",
     permissions: Array.isArray(addon.userPermissions?.permissions)
       ? addon.userPermissions.permissions.map(String)
@@ -196,8 +234,42 @@ function serializeAddon(addon) {
   };
 }
 
+let pendingExtensionsRefreshTimer = null;
+function scheduleExtensionsRefresh(delayMs = 80) {
+  if (pendingExtensionsRefreshTimer !== null) {
+    clearTimeout(pendingExtensionsRefreshTimer);
+  }
+  pendingExtensionsRefreshTimer = setTimeout(() => {
+    pendingExtensionsRefreshTimer = null;
+    emitExtensionsList();
+  }, delayMs);
+}
+
+async function waitForAddonPolicyReady(extId, timeoutMs = 1500) {
+  const id = String(extId || "");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const policy = WebExtensionPolicy?.getByID?.(id);
+      const ext = policy?.extension || getLiveExtension(id);
+      if ((policy?.active || ext?.policy?.active) && ext?.manifest) {
+        return true;
+      }
+      if (AddonManager) {
+        const addon = await AddonManager.getAddonByID(id);
+        if (!addon || addon.userDisabled || addon.appDisabled) {
+          return false;
+        }
+      }
+    } catch (_e) {}
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return false;
+}
+
 function onExtensionManagementReady() {
   emitExtensionsList();
+  scheduleExtensionsRefresh(120);
 }
 
 async function emitExtensionsList() {
@@ -244,7 +316,10 @@ async function installExtensionFromPath(rawPath) {
       return;
     }
     if (file.isDirectory()) {
-      await AddonManager.installTemporaryAddon(file);
+      const addon = await AddonManager.installTemporaryAddon(file);
+      if (addon?.id) {
+        await waitForAddonPolicyReady(addon.id, 1500);
+      }
     } else {
       const install = await AddonManager.getInstallForFile(file, "application/x-xpinstall");
       if (!install) {
@@ -254,9 +329,14 @@ async function installExtensionFromPath(rawPath) {
         });
         return;
       }
-      await install.install();
+      const installed = await install.install();
+      const installedId = installed?.id || install?.addon?.id;
+      if (installedId) {
+        await waitForAddonPolicyReady(installedId, 1500);
+      }
     }
     await emitExtensionsList();
+    scheduleExtensionsRefresh(200);
   } catch (err) {
     sendEvent({
       event: "extension_error",
@@ -982,8 +1062,7 @@ function handleCommand(cmd) {
           }
           if (!ack.wrappedJSObject.handled) {
             try {
-              const policy = WebExtensionPolicy?.getByID?.(extId);
-              const ext = policy?.extension;
+              const ext = getLiveExtension(extId);
               if (ext) {
                 try {
                   await ext.wakeupBackground?.();
@@ -1133,10 +1212,23 @@ function handleCommand(cmd) {
           const addon = await AddonManager.getAddonByID(cmd.id);
           if (addon) {
             if (cmd.enabled) {
-              await addon.enable();
+              if (addon.appDisabled) {
+                sendEvent({
+                  event: "extension_error",
+                  message: `Extension ${addon.name || cmd.id} is marked incompatible or disabled by Gecko runtime.`,
+                });
+              } else {
+                await addon.enable();
+                await waitForAddonPolicyReady(cmd.id, 1500);
+              }
             } else {
               await addon.disable();
             }
+          } else {
+            sendEvent({
+              event: "extension_error",
+              message: `Extension ${cmd.id} is no longer registered in AddonManager.`,
+            });
           }
           await emitExtensionsList();
         } catch (err) {
@@ -2080,17 +2172,53 @@ const extensionCloseTabObserver = {
 };
 
 const addonEventListener = {
-  onInstalled() {
+  onInstalled(addon) {
     emitExtensionsList();
+    if (addon?.id) {
+      waitForAddonPolicyReady(addon.id, 2000).then(() => emitExtensionsList());
+    } else {
+      scheduleExtensionsRefresh(150);
+    }
   },
   onUninstalled() {
     emitExtensionsList();
   },
-  onEnabled() {
+  onEnabling() {
+    scheduleExtensionsRefresh(100);
+  },
+  onEnabled(addon) {
     emitExtensionsList();
+    if (addon?.id) {
+      waitForAddonPolicyReady(addon.id, 1500).then(() => emitExtensionsList());
+    }
   },
   onDisabled() {
     emitExtensionsList();
+  },
+  onOperationCancelled() {
+    scheduleExtensionsRefresh(80);
+  },
+};
+
+const addonInstallListener = {
+  onInstallEnded(_install, addon) {
+    if (addon?.id) {
+      waitForAddonPolicyReady(addon.id, 2000).then(() => emitExtensionsList());
+    } else {
+      scheduleExtensionsRefresh(120);
+    }
+  },
+  onDownloadFailed(install) {
+    sendEvent({
+      event: "extension_error",
+      message: `Extension download failed (${install?.error || "network error"}).`,
+    });
+  },
+  onInstallFailed(install) {
+    sendEvent({
+      event: "extension_error",
+      message: `Extension install failed (${install?.error || "install error"}).`,
+    });
   },
 };
 
@@ -2112,6 +2240,10 @@ const addonInstallObserver = {
       const obj = subject?.wrappedJSObject || subject;
       if (topic === "webextension-permission-prompt") {
         obj?.info?.resolve?.();
+        obj?.resolve?.();
+      } else if (topic === "webextension-install-notify") {
+        obj?.callback?.();
+        scheduleExtensionsRefresh(80);
       } else if (topic === "addon-install-confirmation") {
         const installs = obj?.installs;
         if (Array.isArray(installs)) {
@@ -2121,6 +2253,7 @@ const addonInstallObserver = {
         } else {
           obj?.install?.();
         }
+        scheduleExtensionsRefresh(120);
       } else if (topic === "addon-install-blocked") {
         const host = obj?.originatingURI?.host || "";
         if (host === "addons.mozilla.org" || host.endsWith(".mozilla.org")) {
@@ -2226,6 +2359,7 @@ window.addEventListener(
           );
       } catch (e) {}
       Services.obs.addObserver(addonInstallObserver, "webextension-permission-prompt");
+      Services.obs.addObserver(addonInstallObserver, "webextension-install-notify");
       Services.obs.addObserver(addonInstallObserver, "addon-install-confirmation");
       Services.obs.addObserver(addonInstallObserver, "addon-install-blocked");
       Services.obs.addObserver(addonInstallObserver, "addon-install-failed");
@@ -2245,14 +2379,28 @@ window.addEventListener(
       if (AddonManager) {
         try {
           AddonManager.addAddonListener(addonEventListener);
+          AddonManager.addInstallListener(addonInstallListener);
         } catch (e) {}
       }
       if (Management) {
         try {
+          Management.on("startup", onExtensionManagementReady);
           Management.on("ready", onExtensionManagementReady);
         } catch (e) {}
       }
       aetherHost.startIpc();
+      // Signal ExtensionParent.browserStartupPromise / browserPaintedPromise and XPIProvider DB startup
+      // so background/event pages and AMO installs never hang waiting for Firefox desktop chrome.
+      try {
+        Services.tm.dispatchToMainThread(() => {
+          try {
+            Services.obs.notifyObservers(null, "sessionstore-windows-restored");
+            Services.obs.notifyObservers(null, "extensions-late-startup");
+            Services.obs.notifyObservers(window, "browser-delayed-startup-finished");
+          } catch (_e) {}
+          scheduleExtensionsRefresh(120);
+        });
+      } catch (e) {}
       try {
         const { Downloads } = ChromeUtils.importESModule(
           "resource://gre/modules/Downloads.sys.mjs"
@@ -2302,13 +2450,16 @@ window.addEventListener("unload", () => {
     Services.obs.removeObserver(permissionPromptObserver, "aether-permission-prompt");
     Services.obs.removeObserver(clipboardObserver, "aether-clipboard-set");
     Services.obs.removeObserver(addonInstallObserver, "webextension-permission-prompt");
+    Services.obs.removeObserver(addonInstallObserver, "webextension-install-notify");
     Services.obs.removeObserver(addonInstallObserver, "addon-install-confirmation");
     Services.obs.removeObserver(addonInstallObserver, "addon-install-blocked");
     Services.obs.removeObserver(addonInstallObserver, "addon-install-failed");
     if (AddonManager) {
       AddonManager.removeAddonListener(addonEventListener);
+      AddonManager.removeInstallListener(addonInstallListener);
     }
     if (Management) {
+      Management.off("startup", onExtensionManagementReady);
       Management.off("ready", onExtensionManagementReady);
     }
   } catch (e) {}

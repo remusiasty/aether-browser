@@ -197,7 +197,23 @@ pub fn render_site_privacy_popup(
 
         // Extensions quick row
         ui.separator();
-        ui.strong("Extensions");
+        ui.horizontal(|ui| {
+            ui.strong("Extensions");
+            ui.spacer();
+            if ui
+                .add(
+                    Button::new("Manage")
+                        .icon(Icon::Sliders)
+                        .small()
+                        .static_press(),
+                )
+                .on_hover_text(ui, "Manage Extensions (aether://extensions)")
+                .clicked
+            {
+                ui.ctx.set_popup(pop_id, false);
+                commands.push(AppCommand::OpenExtensionsPage);
+            }
+        });
         ui.horizontal(|ui| {
             ui.spacing = 6.0;
             if ui
@@ -213,16 +229,28 @@ pub fn render_site_privacy_popup(
                 ui.ctx.set_popup(pop_id, false);
                 commands.push(AppCommand::OpenExtensionsMarketplace);
             }
-            for ext in state.extensions.iter().filter(|e| e.enabled).take(4) {
+            let mut sorted_exts: Vec<_> = state.extensions.iter().collect();
+            sorted_exts.sort_by_key(|e| !e.enabled);
+            for ext in sorted_exts.into_iter().take(4) {
+                let short_name: String = ext.name.chars().take(7).collect();
+                let mut btn = Button::new(&short_name)
+                    .id(Id::new(("site-pop-ext", ext.id.as_str())))
+                    .icon(Icon::Grid)
+                    .small()
+                    .static_press();
+                if ext.enabled {
+                    btn = btn.selected(true);
+                }
                 if ui
-                    .add(
-                        Button::new(&ext.name.chars().take(7).collect::<String>())
-                            .id(Id::new(("site-pop-ext", ext.id.as_str())))
-                            .icon(Icon::Grid)
-                            .small()
-                            .static_press(),
+                    .add(btn)
+                    .on_hover_text(
+                        ui,
+                        if ext.enabled {
+                            "Open extension"
+                        } else {
+                            "Enable & open extension"
+                        },
                     )
-                    .on_hover_text(ui, "Open")
                     .clicked
                 {
                     ui.ctx.set_popup(pop_id, false);
@@ -983,6 +1011,47 @@ mod tests {
                 } if request_id == "perm-99"
             )),
             "Expected Allow+Remember command, got {out_cmds:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn site_privacy_popup_shows_both_disabled_and_enabled_extensions() -> anyhow::Result<()> {
+        let db = crate::storage::Database::open_in_memory()?;
+        let prof = crate::browser::BrowserProfile::from_root(
+            "default",
+            &std::env::temp_dir().join("aether-site-pop-ext-test"),
+        );
+        let mut state = crate::core::lifecycle::bootstrap_state(&db, prof)?;
+        state.extensions = vec![crate::browser::ExtensionInfo {
+            id: "{b9db16a4-6edc-47ec-a1f4-b86292ed211d}".to_owned(),
+            name: "Video DownloadHelper".to_owned(),
+            version: "9.5.0.2".to_owned(),
+            description: String::new(),
+            enabled: false,
+            temporarily_installed: false,
+            has_popup: true,
+            options_url: String::new(),
+            homepage_url: String::new(),
+            permissions: Vec::new(),
+        }];
+        let mut ctx = Context::new();
+        ctx.set_accessibility(true);
+        let pop_id = Id::new("test-site-pop-ext");
+        ctx.set_popup(pop_id, true);
+        let anchor = Rect::from_min_size(vec2(120.0, 40.0), vec2(220.0, 32.0));
+        let mut cmds = Vec::new();
+        ctx.begin_frame(vec2(1280.0, 900.0), 1.0, 0.1, &[]);
+        let _ = render_site_privacy_popup(&mut ctx, "test-site-pop-ext", anchor, &state, &mut cmds);
+        ctx.end_frame();
+        let nodes = ctx.access_nodes();
+        assert!(
+            nodes.iter().any(|n| n.label.contains("Video D")),
+            "Disabled installed extension must still appear in site popup Extensions row"
+        );
+        assert!(
+            nodes.iter().any(|n| n.label == "Manage"),
+            "Site popup Extensions row must include Manage button"
         );
         Ok(())
     }

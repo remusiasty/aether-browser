@@ -22,7 +22,7 @@ pub struct Toggle<'a> {
 }
 
 impl<'a> Toggle<'a> {
-    /// Creates a switch for `on` using the active theme accent color.
+    /// Creates a switch for `on` using standard switch green by default.
     pub fn new(on: &'a mut bool) -> Self {
         Self {
             on,
@@ -43,7 +43,7 @@ impl<'a> Toggle<'a> {
         self.label = label;
         self
     }
-    /// Overrides the color when on. Defaults to `Theme::accent`.
+    /// Overrides the color when on. Defaults to [`Color::GREEN`].
     pub fn tint(mut self, color: Color) -> Self {
         self.tint = Some(color);
         self
@@ -134,7 +134,7 @@ impl Widget for Toggle<'_> {
         let thumb = thumb_rect(ui.ctx, vec2(ox + d.pos.value, track.center().y), &f);
         let glass = thumb_glass(ui.ctx, thumb, &f, knob, k);
         let tc = ui.surface.text_color();
-        let on_c = self.tint.unwrap_or(ui.ctx.theme.accent);
+        let on_c = self.tint.unwrap_or(Color::GREEN);
         let is_light_surface = ui.surface.darkness() <= 0.5;
         let mut p = ui.painter();
         if let Some(l) = &text {
