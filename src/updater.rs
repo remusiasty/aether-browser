@@ -271,20 +271,48 @@ fn api_release_to_info(api: ApiRelease) -> GitHubReleaseInfo {
         .filter(|s| !s.is_empty())
         .unwrap_or(&api.tag_name)
         .to_owned();
-    let installer = api
-        .assets
-        .iter()
-        .find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            (n.ends_with(".exe") || n.ends_with(".msi"))
-                && is_trusted_github_asset_url(&a.browser_download_url)
-        })
-        .or_else(|| {
-            api.assets.iter().find(|a| {
-                a.name.to_ascii_lowercase().ends_with(".zip")
+    let installer = if cfg!(target_os = "windows") {
+        api.assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                (n.ends_with(".exe") || n.ends_with(".msi"))
                     && is_trusted_github_asset_url(&a.browser_download_url)
             })
-        });
+            .or_else(|| {
+                api.assets.iter().find(|a| {
+                    a.name.to_ascii_lowercase().ends_with(".zip")
+                        && is_trusted_github_asset_url(&a.browser_download_url)
+                })
+            })
+    } else {
+        let deb_arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        api.assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".deb")
+                    && n.contains(deb_arch)
+                    && is_trusted_github_asset_url(&a.browser_download_url)
+            })
+            .or_else(|| {
+                api.assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.ends_with(".deb") && is_trusted_github_asset_url(&a.browser_download_url)
+                })
+            })
+            .or_else(|| {
+                api.assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    (n.ends_with(".appimage") || n.ends_with(".tar.gz"))
+                        && is_trusted_github_asset_url(&a.browser_download_url)
+                })
+            })
+    };
 
     GitHubReleaseInfo {
         tag_name: api.tag_name,
@@ -1184,9 +1212,31 @@ pub fn launch_update_installer(installer_path: &Path) -> Result<UpdateLaunchOutc
     Ok(UpdateLaunchOutcome::InteractiveLaunched)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn launch_update_installer(installer_path: &Path) -> Result<UpdateLaunchOutcome, String> {
+    if !installer_path.is_file() {
+        return Err("Selected update package does not exist".to_owned());
+    }
+    let ext = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ext != "deb" {
+        return Err(
+            "Selected package must be a `.deb` installer on Debian/Ubuntu/Zorin OS (or use Source Updates for Dev/Beta).".to_owned(),
+        );
+    }
+    std::process::Command::new("xdg-open")
+        .arg(installer_path)
+        .spawn()
+        .map_err(|e| format!("Failed opening .deb package installer: {e}"))?;
+    Ok(UpdateLaunchOutcome::InteractiveLaunched)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn launch_update_installer(_installer_path: &Path) -> Result<UpdateLaunchOutcome, String> {
-    Err("Self-update installer execution is currently implemented for Windows".to_owned())
+    Err("Self-update installer execution is currently implemented for Windows and Debian/Ubuntu `.deb` hosts".to_owned())
 }
 
 #[cfg(target_os = "windows")]

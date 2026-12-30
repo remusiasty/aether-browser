@@ -70,6 +70,21 @@ export MOZCONFIG="$MOZCONFIG_PATH"
 
 cd "$GECKO_SRC"
 if [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
+  if [ -f /etc/debian_version ] && command -v apt-get >/dev/null 2>&1; then
+    APT_PREFIX=""
+    if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+      APT_PREFIX="sudo"
+    fi
+    if [ "$(id -u)" -eq 0 ] || [ -n "$APT_PREFIX" ]; then
+      echo "Installing Debian/Ubuntu/Zorin build dependencies via apt-get..."
+      $APT_PREFIX apt-get update -qq
+      $APT_PREFIX env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential pkg-config python3 python3-venv unzip zip rsync curl git dpkg-dev \
+        clang lld llvm nasm yasm m4 \
+        libgtk-3-dev libdbus-glib-1-dev libasound2-dev libxt-dev \
+        libx11-xcb-dev libwayland-dev libvulkan-dev libxkbcommon-dev libxkbcommon-x11-dev || true
+    fi
+  fi
   echo "Bootstrapping Mozilla Firefox build dependencies (--no-interactive)..."
   ./mach --no-interactive bootstrap --application-choice=browser || true
 fi

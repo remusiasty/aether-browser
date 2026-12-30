@@ -18,14 +18,16 @@ A cross-platform desktop web browser written primarily in Rust ([rust-glass](ven
    powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
    ```
 
-## Build & Run (Linux / Ubuntu / Fedora / Arch VM)
-1. Install Rust (`rustup`) plus standard Linux GTK3 / X11 / Wayland / Vulkan build libraries (required by Gecko + `winit` + `wgpu`), then build both patched Gecko (`esr153`) and Aether Browser in one command:
+## Build & Run (Debian / Ubuntu / Zorin OS VM)
+1. Install Rust (`rustup`) — `scripts/build_gecko_linux.sh` automatically installs required Debian/Ubuntu/Zorin OS `apt` build libraries (`GTK3`, `Vulkan`, `Wayland`, `X11`, `clang`, `lld`, `dpkg-dev`, etc.) and compiles patched Gecko (`esr153`), then `scripts/build_linux.sh` builds Aether Browser and packages both `.tar.gz` and `.deb`:
    ```bash
-   ./scripts/build_linux.sh --with-gecko
+   ./scripts/build_linux.sh --with-gecko --deb
    ```
-   *(If patched Gecko is already built under `engine/obj-gecko/dist/bin/` or `engine/runtime/`, omit `--with-gecko`.)*
-2. Run Rust tests or launch directly:
+   *(On Debian/Ubuntu/Zorin OS, `--deb` also runs automatically whenever `dpkg-deb` is installed. Note: if building a `.deb` for Zorin OS 17 (`22.04`) and Zorin OS 18 (`24.04`), build on the older LTS target such as Ubuntu 22.04 / Zorin 17 for forward `glibc` compatibility.)*
+2. Install the generated `.deb` on Debian / Ubuntu / Zorin OS, or launch locally:
    ```bash
+   sudo apt install ./dist/aether-browser_*_amd64.deb
+   # or run tests / launch locally without installing:
    cargo test
    cargo run --release
    ```
