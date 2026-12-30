@@ -1,6 +1,6 @@
 ﻿[package]
 name = "aether-browser"
-version = "0.1.1-dev.5"
+version = "0.1.1-dev.6"
 edition = "2024"
 authors = ["remusiasty"]
 repository = "https://github.com/remusiasty/aether-browser"
@@ -88,4 +88,4 @@ lto = "thin"
 codegen-units = 1
 
 [package.metadata.aether]
-display_version = "0.1.1e-dev"
+display_version = "0.1.1f-dev"

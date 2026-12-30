@@ -113,6 +113,9 @@ pub struct GlassSettings {
     /// Monochrome film grain overlay strength `[0.0, 1.0]`.
     #[serde(default = "default_gradient_grain")]
     pub gradient_grain: f32,
+    /// Render web pages edge-to-edge without outer Liquid Glass viewport borders/insets.
+    #[serde(default)]
+    pub edge_to_edge_pages: bool,
 }
 
 impl GlassSettings {
@@ -161,6 +164,7 @@ impl Default for GlassSettings {
             gradient_colors: default_gradient_colors(),
             gradient_angle_deg: default_gradient_angle(),
             gradient_grain: default_gradient_grain(),
+            edge_to_edge_pages: false,
         }
     }
 }
@@ -202,6 +206,7 @@ impl GlassSettings {
             gradient_colors: colors,
             gradient_angle_deg: self.gradient_angle_deg.rem_euclid(360.0),
             gradient_grain: self.gradient_grain.clamp(0.0, 1.0),
+            edge_to_edge_pages: self.edge_to_edge_pages,
         }
     }
 }

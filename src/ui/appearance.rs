@@ -1,4 +1,5 @@
 use crate::config::{AppearanceMode, BackdropKind, ContainerProfile, GlassSettings};
+use crate::core::state::ActiveAddonTheme;
 use crate::platform::{app_data_dir, current_desktop_wallpaper_path, detect_system_dark_theme};
 use rust_glass::material::Material;
 use rust_glass::paint::ImageId;
@@ -394,6 +395,113 @@ impl BackdropRenderer {
         let full = ctx.screen.expand(64.0);
         ctx.background().fill(full, 0.0, solid_color);
     }
+}
+
+/// Parse common CSS colors emitted by Gecko LightweightThemeManager (`#RRGGBB`, `#RGB`,
+/// `rgb(...)`, `rgba(...)`, or basic named colors) into a `rust_glass::Color`.
+pub fn parse_css_color(raw: &str) -> Option<Color> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("white") {
+        return Some(Color::WHITE);
+    }
+    if s.eq_ignore_ascii_case("black") {
+        return Some(Color::rgb(0.0, 0.0, 0.0));
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 3 {
+            let mut full = String::with_capacity(6);
+            for ch in hex.chars() {
+                full.push(ch);
+                full.push(ch);
+            }
+            return parse_hex_color(&full);
+        }
+        if hex.len() == 6 {
+            return parse_hex_color(hex);
+        }
+        if hex.len() == 8 {
+            let base = parse_hex_color(&hex[..6])?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            return Some(base.alpha(f32::from(a) / 255.0));
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    let inner = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))
+        .and_then(|rest| rest.strip_suffix(')'))?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let r = parts[0].parse::<f32>().ok()?.clamp(0.0, 255.0) / 255.0;
+    let g = parts[1].parse::<f32>().ok()?.clamp(0.0, 255.0) / 255.0;
+    let b = parts[2].parse::<f32>().ok()?.clamp(0.0, 255.0) / 255.0;
+    let a = parts
+        .get(3)
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    Some(Color::rgba(r, g, b, a))
+}
+
+fn relative_luminance(col: Color) -> f32 {
+    let [r, g, b, _] = col.to_array();
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Resolve whether an active Mozilla WebExtension theme represents a dark palette.
+pub fn addon_theme_effective_dark(theme: &ActiveAddonTheme, fallback_dark: bool) -> bool {
+    if let Some(d) = theme.is_dark {
+        return d;
+    }
+    if let Some(frame) =
+        parse_css_color(&theme.frame_color).or_else(|| parse_css_color(&theme.toolbar_color))
+    {
+        return relative_luminance(frame) < 0.50;
+    }
+    if let Some(text) = parse_css_color(&theme.text_color) {
+        return relative_luminance(text) > 0.55;
+    }
+    fallback_dark
+}
+
+/// Apply an active Mozilla WebExtension theme onto `rust_glass::Theme` chrome tokens.
+pub fn apply_addon_theme_to_glass(ctx: &mut Context, theme: &ActiveAddonTheme) {
+    let dark = addon_theme_effective_dark(theme, ctx.theme.dark);
+    ctx.theme.dark = dark;
+    ctx.theme.adaptive = false;
+    if let Some(accent) = parse_css_color(&theme.accent_color) {
+        ctx.theme.accent = Color::rgb(accent.r, accent.g, accent.b);
+    }
+}
+
+/// Paint an active Mozilla WebExtension theme's frame/toolbar colors behind Aether chrome.
+pub fn paint_addon_theme_background(ctx: &mut Context, theme: &ActiveAddonTheme) -> bool {
+    let frame =
+        parse_css_color(&theme.frame_color).or_else(|| parse_css_color(&theme.toolbar_color));
+    let Some(frame_col) = frame else {
+        return false;
+    };
+    let solid = Color::rgb(frame_col.r, frame_col.g, frame_col.b);
+    ctx.clear_color = solid;
+    let full = ctx.screen.expand(64.0);
+    ctx.background().fill(full, 0.0, solid);
+    if let Some(toolbar_col) = parse_css_color(&theme.toolbar_color) {
+        let top_band = Rect::from_min_size(
+            ctx.screen.min - vec2(16.0, 16.0),
+            vec2(ctx.screen.width() + 32.0, 118.0),
+        );
+        ctx.background().fill(
+            top_band,
+            0.0,
+            toolbar_col.alpha(toolbar_col.a.clamp(0.35, 0.85)),
+        );
+    }
+    true
 }
 
 /// Synchronize `rust_glass::Theme` optical glass parameters with clean edge & text contrast.
@@ -1284,5 +1392,31 @@ mod tests {
             liq_edge_contrast > fr_edge_contrast + 8,
             "Liquid preset Sidebar must be noticeably clearer (less blurred) than Frosted preset ({liq_edge_contrast} vs {fr_edge_contrast})"
         );
+    }
+
+    #[test]
+    fn addon_theme_color_parsing_and_glass_application() {
+        assert_eq!(parse_css_color("#1a2238"), parse_hex_color("1a2238"));
+        assert!(parse_css_color("#abc").is_some());
+        assert!(parse_css_color("rgb(26, 34, 56)").is_some());
+        assert!(parse_css_color("rgba(255, 255, 255, 0.5)").is_some());
+
+        let dark_theme = ActiveAddonTheme {
+            id: "dark@themes.mozilla.org".to_owned(),
+            frame_color: "rgb(20, 24, 38)".to_owned(),
+            toolbar_color: "#242c44".to_owned(),
+            text_color: "#f1f5f9".to_owned(),
+            accent_color: "#38bdf8".to_owned(),
+            is_dark: None,
+        };
+        assert!(addon_theme_effective_dark(&dark_theme, false));
+
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(800.0, 600.0), 1.0, 0.1, &[]);
+        apply_addon_theme_to_glass(&mut ctx, &dark_theme);
+        assert!(ctx.theme.dark);
+        assert!(!ctx.theme.adaptive);
+        assert!(paint_addon_theme_background(&mut ctx, &dark_theme));
+        ctx.end_frame();
     }
 }

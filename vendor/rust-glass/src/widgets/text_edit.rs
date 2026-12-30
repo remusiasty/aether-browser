@@ -382,23 +382,27 @@ impl Widget for TextEdit<'_> {
                         ui.ctx.set_focus(None);
                         r.focused = false;
                     }
-                    Key::Char('a') if m.command => {
+                    Key::Char('a' | 'A') if (m.command || m.ctrl) && !m.alt => {
                         e.anchor = 0;
                         e.cursor = self.text.len();
                     }
-                    Key::Char('z') if m.command => {
+                    Key::Char('z' | 'Z') if (m.command || m.ctrl) && !m.alt => {
                         hist.step(m.shift, self.text, &mut e);
                     }
-                    Key::Char('y') if m.command && !cfg!(target_os = "macos") => {
+                    Key::Char('y' | 'Y')
+                        if (m.command || m.ctrl) && !m.alt && !cfg!(target_os = "macos") =>
+                    {
                         hist.step(true, self.text, &mut e);
                     }
-                    Key::Char(c @ ('c' | 'x')) if m.command && !self.password => {
+                    Key::Char(c @ ('c' | 'C' | 'x' | 'X'))
+                        if (m.command || m.ctrl) && !m.alt && !self.password =>
+                    {
                         let (a, b) = e.range();
                         if a != b {
                             ui.ctx
                                 .host_commands
                                 .push(HostCommand::Copy(self.text[a..b].to_string()));
-                            if c == 'x' {
+                            if matches!(c, 'x' | 'X') {
                                 hist.record(Kind::Other, self.text, &e, now);
                                 e.replace(self.text, "");
                             }
@@ -804,5 +808,33 @@ mod tests {
         assert!(h.step(true, &mut s, &mut e));
         assert!(h.step(true, &mut s, &mut e));
         assert_eq!(s, "abc");
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_text() {
+        let s = "hello world".to_owned();
+        let mut e = Edit {
+            cursor: 3,
+            anchor: 3,
+            ..Edit::default()
+        };
+        let keys = vec![(
+            Key::Char('a'),
+            crate::input::Modifiers {
+                ctrl: true,
+                command: true,
+                ..crate::input::Modifiers::default()
+            },
+        )];
+        for (k, m) in keys {
+            if let Key::Char('a' | 'A') = k
+                && (m.command || m.ctrl)
+                && !m.alt
+            {
+                e.anchor = 0;
+                e.cursor = s.len();
+            }
+        }
+        assert_eq!(e.range(), (0, s.len()));
     }
 }

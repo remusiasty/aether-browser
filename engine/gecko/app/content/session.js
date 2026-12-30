@@ -652,14 +652,19 @@ window.addEventListener(
         }
       },
     };
+    let lastSentCursor = "";
     const cursorObserver = {
       observe(subject, topic, data) {
         if (topic === "aether-cursor-changed" && subject === browser) {
-          sendEvent(aetherHost, {
-            event: "cursor_changed",
-            session_id: sessionId,
-            cursor: String(data || "default"),
-          });
+          const cur = String(data || "default");
+          if (cur !== lastSentCursor) {
+            lastSentCursor = cur;
+            sendEvent(aetherHost, {
+              event: "cursor_changed",
+              session_id: sessionId,
+              cursor: cur,
+            });
+          }
         }
       },
     };
@@ -671,6 +676,25 @@ window.addEventListener(
             session_id: sessionId,
             url: String(data || ""),
           });
+        }
+      },
+    };
+    const openLinkNewTabObserver = {
+      observe(subject, topic, data) {
+        if (topic === "aether-open-link-new-tab" && subject === browser) {
+          try {
+            const payload = JSON.parse(String(data || "{}"));
+            const targetUrl = String(payload.url || "");
+            if (targetUrl) {
+              sendEvent(aetherHost, {
+                event: "open_tab_requested",
+                url: targetUrl,
+                active: Boolean(payload.active),
+                private_mode: Boolean(init.private_mode),
+                user_context_id: Number(init.user_context_id || 0),
+              });
+            }
+          } catch (_e) {}
         }
       },
     };
@@ -698,6 +722,7 @@ window.addEventListener(
     Services.obs.addObserver(faviconObserver, "aether-favicon-url");
     Services.obs.addObserver(cursorObserver, "aether-cursor-changed");
     Services.obs.addObserver(hoverUrlObserver, "aether-hover-url");
+    Services.obs.addObserver(openLinkNewTabObserver, "aether-open-link-new-tab");
     Services.obs.addObserver(contextMenuObserver, "aether-context-menu");
 
     const formatTlsProtocol = (protoVal) => {
@@ -967,7 +992,11 @@ window.addEventListener(
                 window.focus();
               } catch (e) {}
               browser.focus();
-              if (!init.is_extension_popup) {
+              if (init.is_extension_popup) {
+                try {
+                  browser.messageManager?.sendAsyncMessage("Extension:GrabFocus");
+                } catch (_e) {}
+              } else {
                 Services.obs.notifyObservers(window, "aether-window-active");
               }
             }
@@ -975,6 +1004,11 @@ window.addEventListener(
           case "set_focus":
             if (cmd.focused) {
               browser.focus();
+              if (init.is_extension_popup) {
+                try {
+                  browser.messageManager?.sendAsyncMessage("Extension:GrabFocus");
+                } catch (_e) {}
+              }
             }
             break;
           case "mouse_move":
@@ -1028,10 +1062,8 @@ window.addEventListener(
           }
           case "paste_text": {
             try {
-              const actor =
-                browser.browsingContext?.currentWindowGlobal?.getActor(
-                  "AetherPageInfo"
-                );
+              const bc = Services.focus.focusedContentBrowsingContext || browser.browsingContext;
+              const actor = bc?.currentWindowGlobal?.getActor("AetherPageInfo");
               if (actor) {
                 actor.sendAsyncMessage("Aether:DoCommand", "cmd_paste");
                 break;
@@ -1051,10 +1083,8 @@ window.addEventListener(
                 select_all: "cmd_selectAll",
               };
               const target = cmdMap[cmd.action];
-              const actor =
-                browser.browsingContext?.currentWindowGlobal?.getActor(
-                  "AetherPageInfo"
-                );
+              const bc = Services.focus.focusedContentBrowsingContext || browser.browsingContext;
+              const actor = bc?.currentWindowGlobal?.getActor("AetherPageInfo");
               if (target && actor) {
                 actor.sendAsyncMessage("Aether:DoCommand", target);
               }
@@ -1167,6 +1197,7 @@ window.addEventListener(
           Services.obs.removeObserver(faviconObserver, "aether-favicon-url");
           Services.obs.removeObserver(cursorObserver, "aether-cursor-changed");
           Services.obs.removeObserver(hoverUrlObserver, "aether-hover-url");
+          Services.obs.removeObserver(openLinkNewTabObserver, "aether-open-link-new-tab");
           Services.obs.removeObserver(contextMenuObserver, "aether-context-menu");
         } catch (e) {}
         try {

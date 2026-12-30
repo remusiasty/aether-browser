@@ -120,7 +120,7 @@ pub fn bootstrap_state_with_registry(
         .collect();
 
     let (group_records, tab_records) = db.load_session()?;
-    let tab_groups: Vec<TabGroup> = group_records
+    let mut tab_groups: Vec<TabGroup> = group_records
         .into_iter()
         .map(|g| TabGroup {
             id: g.id,
@@ -201,6 +201,7 @@ pub fn bootstrap_state_with_registry(
             active_tab_index = tabs.len() - 1;
         }
     }
+    crate::sidebar::tabs::prune_empty_groups(&mut tab_groups, &tabs);
 
     let initial_container_id = tabs
         .get(active_tab_index)
@@ -238,6 +239,7 @@ pub fn bootstrap_state_with_registry(
         devtools: None,
         extensions: Vec::new(),
         extension_error: None,
+        active_addon_theme: None,
         active_extension_popup: None,
         page_context_menu: None,
         gecko_prefs: Vec::new(),

@@ -31,6 +31,15 @@ export class AetherPageInfoParent extends JSWindowActorParent {
           String(message.data || "")
         );
       }
+    } else if (message.name === "Aether:OpenLinkNewTab") {
+      const browser = this.browsingContext?.top?.embedderElement;
+      if (browser) {
+        Services.obs.notifyObservers(
+          browser,
+          "aether-open-link-new-tab",
+          JSON.stringify(message.data || {})
+        );
+      }
     } else if (message.name === "Aether:ContextMenu") {
       const browser = this.browsingContext?.top?.embedderElement;
       if (browser) {

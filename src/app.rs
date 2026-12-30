@@ -14,7 +14,8 @@ use crate::core::lifecycle::{
     persist_session_and_config, profile_for_id, profiles_registry_path, save_profiles_registry,
 };
 use crate::core::state::{
-    ActiveExtensionPopup, DevToolsPaneState, PageContextMenuState, PendingPermissionPrompt,
+    ActiveAddonTheme, ActiveExtensionPopup, DevToolsPaneState, PageContextMenuState,
+    PendingPermissionPrompt,
 };
 use crate::core::{AppCommand, AppState, SettingsAnchor};
 #[cfg(target_os = "windows")]
@@ -34,8 +35,9 @@ use crate::sidebar::tabs::{
 use crate::storage::models::PermissionDecision;
 use crate::storage::{Database, DownloadStatus, WebPanelRecord};
 use crate::ui::appearance::{
-    BackdropRenderer, is_dark_appearance, lookup_favicon_for_session_or_url,
-    resolve_container_visual, sync_theme_to_glass,
+    BackdropRenderer, apply_addon_theme_to_glass, is_dark_appearance,
+    lookup_favicon_for_session_or_url, paint_addon_theme_background, resolve_container_visual,
+    sync_theme_to_glass,
 };
 use crate::ui::browser_view::{
     BrowserViewportProps, ExtensionPopupOverlayProps, SessionImageCache, compute_devtools_split,
@@ -1048,6 +1050,36 @@ impl AetherBrowserApp {
                 self.state.extensions = extensions;
                 self.state.extension_error = None;
             }
+            EngineEvent::ThemeUpdated {
+                active,
+                id,
+                frame_color,
+                toolbar_color,
+                text_color,
+                accent_color,
+                is_dark,
+            } => {
+                self.state.active_addon_theme = if active {
+                    Some(ActiveAddonTheme {
+                        id,
+                        frame_color,
+                        toolbar_color,
+                        text_color,
+                        accent_color,
+                        is_dark,
+                    })
+                } else {
+                    None
+                };
+                self.backdrop.invalidate();
+                apply_window_chrome(
+                    self.hwnd_raw,
+                    self.state.config.appearance_mode,
+                    &self.state.config.glass,
+                );
+                self.sync_runtime_prefs_to_gecko();
+                ctx.request_repaint();
+            }
             EngineEvent::ExtensionError { message } => {
                 tracing::warn!("Gecko extension notice: {message}");
                 self.state.extension_error = Some(message);
@@ -1695,6 +1727,7 @@ impl AetherBrowserApp {
                     {
                         self.state.active_tab_index = idx;
                     }
+                    prune_empty_groups(&mut self.state.tab_groups, &self.state.tabs);
                     self.save_config_now();
                 }
             }
@@ -1733,6 +1766,7 @@ impl AetherBrowserApp {
                     {
                         self.state.active_tab_index = idx;
                     }
+                    prune_empty_groups(&mut self.state.tab_groups, &self.state.tabs);
                     self.save_config_now();
                 }
             }
@@ -1988,6 +2022,7 @@ impl AetherBrowserApp {
                             grp.workspace_id = fallback.clone();
                         }
                     }
+                    prune_empty_groups(&mut self.state.tab_groups, &self.state.tabs);
                     self.state
                         .config
                         .workspaces
@@ -2679,6 +2714,21 @@ impl AetherBrowserApp {
                 }
             }
             AppCommand::SetAppearanceMode(mode) => {
+                if self.state.active_addon_theme.take().is_some() {
+                    let theme_ids: Vec<String> = self
+                        .state
+                        .extensions
+                        .iter()
+                        .filter(|e| e.addon_type == "theme" && e.enabled)
+                        .map(|e| e.id.clone())
+                        .collect();
+                    for id in theme_ids {
+                        let _ = self
+                            .engine
+                            .send(EngineCommand::SetExtensionEnabled { id, enabled: false });
+                    }
+                    self.backdrop.invalidate();
+                }
                 self.state.config.appearance_mode = mode;
                 apply_window_chrome(self.hwnd_raw, mode, &self.state.config.glass);
                 self.sync_runtime_prefs_to_gecko();
@@ -5045,11 +5095,21 @@ impl App for AetherBrowserApp {
             &self.state.config.glass,
             specular_refraction,
         );
-        self.backdrop.paint_background(
-            ctx,
-            self.state.config.appearance_mode,
-            &self.state.config.glass,
-        );
+        if let Some(ref addon_theme) = self.state.active_addon_theme {
+            apply_addon_theme_to_glass(ctx, addon_theme);
+        }
+        let painted_addon_theme = self
+            .state
+            .active_addon_theme
+            .as_ref()
+            .is_some_and(|t| paint_addon_theme_background(ctx, t));
+        if !painted_addon_theme {
+            self.backdrop.paint_background(
+                ctx,
+                self.state.config.appearance_mode,
+                &self.state.config.glass,
+            );
+        }
 
         let screen = ctx.screen.size();
         let pad = 12.0;
@@ -5088,18 +5148,17 @@ impl App for AetherBrowserApp {
 
         // Websites compact ONLY when the Sidebar is locked open permanently (`visible == true`).
         // Compact hover mode NEVER shrinks/reflows websites and floats cleanly over full width!
-        let gecko_left = if sidebar_locked_open {
-            pad + sidebar_w + gap
-        } else {
-            pad
-        };
-        let gecko_content_rect = Rect {
-            min: vec2(gecko_left, body_top),
-            max: vec2(
-                (screen.x - pad).max(gecko_left + 120.0),
-                (screen.y - pad).max(body_top + 120.0),
-            ),
-        };
+        let edge_to_edge_pages = self.state.config.glass.edge_to_edge_pages;
+        let gecko_content_rect = compute_gecko_content_rect(
+            screen,
+            pad,
+            gap,
+            body_top,
+            show_top_chrome || show_top_tabs,
+            sidebar_locked_open,
+            sidebar_w,
+            edge_to_edge_pages,
+        );
         let settings_left = if sidebar_shown {
             pad + (sidebar_w + gap) * reveal_t
         } else {
@@ -5715,6 +5774,7 @@ impl App for AetherBrowserApp {
                     hover_url: &self.state.hover_url,
                     glass_active,
                     overlays_open,
+                    edge_to_edge: edge_to_edge_pages,
                     blocked_rects: &blocked_rects,
                 },
                 &mut self.image_cache,
@@ -5818,6 +5878,44 @@ impl App for AetherBrowserApp {
     fn close_requested(&mut self, _ctx: &mut Context) -> bool {
         self.shutdown();
         true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_gecko_content_rect(
+    screen: Vec2,
+    pad: f32,
+    gap: f32,
+    body_top: f32,
+    top_bars_visible: bool,
+    sidebar_locked_open: bool,
+    sidebar_w: f32,
+    edge_to_edge: bool,
+) -> Rect {
+    if edge_to_edge {
+        let min_x = if sidebar_locked_open {
+            pad + sidebar_w + gap
+        } else {
+            0.0
+        };
+        let min_y = if top_bars_visible { body_top } else { 0.0 };
+        Rect {
+            min: vec2(min_x, min_y),
+            max: vec2(screen.x.max(min_x + 120.0), screen.y.max(min_y + 120.0)),
+        }
+    } else {
+        let min_x = if sidebar_locked_open {
+            pad + sidebar_w + gap
+        } else {
+            pad
+        };
+        Rect {
+            min: vec2(min_x, body_top),
+            max: vec2(
+                (screen.x - pad).max(min_x + 120.0),
+                (screen.y - pad).max(body_top + 120.0),
+            ),
+        }
     }
 }
 
@@ -6132,6 +6230,101 @@ mod tests {
         assert!(invariant_cmds.iter().any(|c| matches!(
             c,
             EngineCommand::CreateSession { session_id, .. } if session_id == &app.state.tabs[0].id
+        )));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn edge_to_edge_rect_groups_pruning_and_theme_commands() -> anyhow::Result<()> {
+        let full = compute_gecko_content_rect(
+            vec2(1920.0, 1080.0),
+            12.0,
+            10.0,
+            74.0,
+            false,
+            false,
+            260.0,
+            true,
+        );
+        assert_eq!(full, rect(0.0, 0.0, 1920.0, 1080.0));
+
+        let bordered = compute_gecko_content_rect(
+            vec2(1920.0, 1080.0),
+            12.0,
+            10.0,
+            74.0,
+            true,
+            false,
+            260.0,
+            false,
+        );
+        assert_eq!(bordered, rect(12.0, 74.0, 1896.0, 994.0));
+
+        let (mut app, mut cmd_rx, dir) = test_app()?;
+        let mut ctx = Context::new();
+        let mut tab = Tab::new(
+            "grouped-tab-1".to_owned(),
+            "https://example.org/work".to_owned(),
+            false,
+        );
+        tab.group_id = Some("grp-1".to_owned());
+        app.state.tabs.push(tab);
+        app.state.tab_groups.push(crate::browser::TabGroup {
+            id: "grp-1".to_owned(),
+            title: "Work".to_owned(),
+            color_hex: "#60A5FA".to_owned(),
+            collapsed: false,
+            workspace_id: "default".to_owned(),
+        });
+        app.handle_command(
+            AppCommand::TogglePinTab {
+                tab_id: "grouped-tab-1".to_owned(),
+            },
+            &mut ctx,
+        );
+        assert!(
+            app.state.tab_groups.is_empty(),
+            "Pinning the only tab of a group must prune the empty group"
+        );
+
+        app.state.extensions.push(crate::browser::ExtensionInfo {
+            id: "amo-theme@example.org".to_owned(),
+            name: "AMO Theme".to_owned(),
+            version: "1.0".to_owned(),
+            description: String::new(),
+            enabled: true,
+            addon_type: "theme".to_owned(),
+            temporarily_installed: false,
+            has_popup: false,
+            options_url: String::new(),
+            homepage_url: String::new(),
+            permissions: Vec::new(),
+        });
+        app.handle_engine_event(
+            EngineEvent::ThemeUpdated {
+                active: true,
+                id: "amo-theme@example.org".to_owned(),
+                frame_color: "#1a2238".to_owned(),
+                toolbar_color: "#222b45".to_owned(),
+                text_color: "#ffffff".to_owned(),
+                accent_color: "#38bdf8".to_owned(),
+                is_dark: Some(true),
+            },
+            &mut ctx,
+        );
+        assert!(app.state.active_addon_theme.is_some());
+
+        app.handle_command(
+            AppCommand::SetAppearanceMode(AppearanceMode::Dark),
+            &mut ctx,
+        );
+        assert!(app.state.active_addon_theme.is_none());
+        let cmds = drain_cmds(&mut cmd_rx);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            EngineCommand::SetExtensionEnabled { id, enabled: false } if id == "amo-theme@example.org"
         )));
 
         let _ = std::fs::remove_dir_all(&dir);

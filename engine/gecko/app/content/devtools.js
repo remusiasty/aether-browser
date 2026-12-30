@@ -545,6 +545,16 @@ window.addEventListener(
               const target = cmdMap[subCmd.action];
               const fwin = Services.focus.focusedWindow || browser.contentWindow;
               if (target && fwin) {
+                if (target === "cmd_selectAll") {
+                  let activeEl = Services.focus.focusedElement;
+                  while (activeEl?.shadowRoot?.activeElement) {
+                    activeEl = activeEl.shadowRoot.activeElement;
+                  }
+                  if (activeEl && typeof activeEl.select === "function") {
+                    activeEl.select();
+                    break;
+                  }
+                }
                 if (fwin.docShell) {
                   fwin.docShell.doCommand(target);
                 } else if (target === "cmd_selectAll") {

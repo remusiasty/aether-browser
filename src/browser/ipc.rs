@@ -63,6 +63,10 @@ pub struct AdblockCosmeticRule {
     pub exclude_domains: Vec<String>,
     pub selector: String,
 }
+fn default_addon_type() -> String {
+    "extension".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionInfo {
     pub id: String,
@@ -70,6 +74,8 @@ pub struct ExtensionInfo {
     pub version: String,
     pub description: String,
     pub enabled: bool,
+    #[serde(default = "default_addon_type")]
+    pub addon_type: String,
     pub temporarily_installed: bool,
     #[serde(default)]
     pub has_popup: bool,
@@ -473,6 +479,21 @@ pub enum EngineEvent {
         error_code: String,
         #[serde(default)]
         built_in_root: bool,
+    },
+    ThemeUpdated {
+        active: bool,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        frame_color: String,
+        #[serde(default)]
+        toolbar_color: String,
+        #[serde(default)]
+        text_color: String,
+        #[serde(default)]
+        accent_color: String,
+        #[serde(default)]
+        is_dark: Option<bool>,
     },
     EngineError {
         message: String,

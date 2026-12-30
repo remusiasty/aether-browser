@@ -256,7 +256,7 @@ this.browserAction = class extends ExtensionAPIPersistent {
         event: "onUserSettingsChanged",
         extensionApi: this,
       }).api(),
-      getUserSettings: () => ({}),
+      getUserSettings: () => Promise.resolve({ isOnToolbar: true }),
       openPopup: async (options = undefined) => {
         const targetTab =
           options?.windowId != null

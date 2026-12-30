@@ -12,32 +12,55 @@ export class AetherPageInfoChild extends JSWindowActorChild {
   #lastCursor = "";
   #lastHoverUrl = "";
   #lastCursorMs = 0;
+  #cursorTrailingTimer = null;
   #pendingCursorTarget = null;
   #cursorIdleScheduled = false;
   #lastContextDomRef = null;
 
   handleEvent(event) {
     if (event.type === "mousemove") {
-      const now = event.timeStamp || Date.now();
-      if (now - this.#lastCursorMs < 64) {
-        return;
-      }
-      this.#lastCursorMs = now;
-      this.#pendingCursorTarget = event.target;
-      if (!this.#cursorIdleScheduled) {
-        this.#cursorIdleScheduled = true;
-        ChromeUtils.idleDispatch(() => {
-          this.#cursorIdleScheduled = false;
+      this.#pendingCursorTarget = event.composedTarget || event.target;
+      const doc = this.document;
+      const win = doc?.defaultView;
+      const now = Date.now();
+      if (now - this.#lastCursorMs >= 16) {
+        if (this.#cursorTrailingTimer && win) {
+          win.clearTimeout(this.#cursorTrailingTimer);
+          this.#cursorTrailingTimer = null;
+        }
+        this.#lastCursorMs = now;
+        if (!this.#cursorIdleScheduled) {
+          this.#cursorIdleScheduled = true;
+          ChromeUtils.idleDispatch(() => {
+            this.#cursorIdleScheduled = false;
+            const target = this.#pendingCursorTarget;
+            if (target) {
+              this.#reportCursor(target);
+            }
+          });
+        }
+      } else if (win && !this.#cursorTrailingTimer) {
+        this.#cursorTrailingTimer = win.setTimeout(() => {
+          this.#cursorTrailingTimer = null;
+          this.#lastCursorMs = Date.now();
           const target = this.#pendingCursorTarget;
-          this.#pendingCursorTarget = null;
           if (target) {
             this.#reportCursor(target);
           }
-        });
+        }, 20);
       }
       return;
     }
+    if (event.type === "mouseout") {
+      this.#lastCursor = "";
+      return;
+    }
     if (event.type === "mouseleave") {
+      this.#pendingCursorTarget = null;
+      if (this.#cursorTrailingTimer && this.document?.defaultView) {
+        this.document.defaultView.clearTimeout(this.#cursorTrailingTimer);
+        this.#cursorTrailingTimer = null;
+      }
       if (this.#lastCursor !== "default") {
         this.#lastCursor = "default";
         this.sendAsyncMessage("Aether:Cursor", "default");
@@ -46,6 +69,36 @@ export class AetherPageInfoChild extends JSWindowActorChild {
         this.#lastHoverUrl = "";
         this.sendAsyncMessage("Aether:HoverUrl", "");
       }
+      return;
+    }
+    if (
+      (event.type === "click" && event.button === 0 && (event.ctrlKey || event.metaKey)) ||
+      (event.type === "auxclick" && event.button === 1)
+    ) {
+      if (event.defaultPrevented) {
+        return;
+      }
+      const rawTarget = event.composedTarget || event.target;
+      const link = this.#closestComposed(rawTarget, "a[href], area[href]");
+      if (!link?.href) {
+        return;
+      }
+      try {
+        const parsed = new URL(link.href, this.document?.baseURI || undefined);
+        if (
+          parsed.protocol !== "http:" &&
+          parsed.protocol !== "https:" &&
+          parsed.protocol !== "file:"
+        ) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        this.sendAsyncMessage("Aether:OpenLinkNewTab", {
+          url: parsed.href,
+          active: Boolean(event.shiftKey),
+        });
+      } catch (_e) {}
       return;
     }
     if (event.type === "contextmenu") {
@@ -92,10 +145,42 @@ export class AetherPageInfoChild extends JSWindowActorChild {
 
   receiveMessage(message) {
     if (message.name === "Aether:DoCommand") {
+      const cmdName = String(message.data || "");
       try {
+        if (cmdName === "cmd_selectAll") {
+          let active = this.document?.activeElement || null;
+          while (active?.shadowRoot?.activeElement) {
+            active = active.shadowRoot.activeElement;
+          }
+          if (active && typeof active.select === "function") {
+            active.select();
+            try {
+              if (typeof active.value === "string" && typeof active.setSelectionRange === "function") {
+                active.setSelectionRange(0, active.value.length);
+              }
+            } catch (_e) {}
+            return null;
+          }
+          if (active?.isContentEditable) {
+            const win = this.document?.defaultView;
+            const sel = win?.getSelection?.();
+            if (sel && this.document?.createRange) {
+              const range = this.document.createRange();
+              range.selectNodeContents(active);
+              sel.removeAllRanges();
+              sel.addRange(range);
+              return null;
+            }
+          }
+        }
         const docShell = this.browsingContext?.docShell;
         if (docShell) {
-          docShell.doCommand(String(message.data || ""));
+          docShell.doCommand(cmdName);
+        }
+        if (cmdName === "cmd_selectAll") {
+          try {
+            this.document?.execCommand?.("selectAll", false, null);
+          } catch (_e) {}
         }
       } catch (e) {}
     } else if (message.name === "Aether:RequestIcon") {
@@ -142,6 +227,21 @@ export class AetherPageInfoChild extends JSWindowActorChild {
     } catch (e) {}
   }
 
+  #closestComposed(target, selector) {
+    let cur = target?.nodeType === 1 ? target : target?.parentElement;
+    while (cur) {
+      if (typeof cur.closest === "function") {
+        const match = cur.closest(selector);
+        if (match) {
+          return match;
+        }
+      }
+      const root = cur.getRootNode?.();
+      cur = root && root.host ? root.host : null;
+    }
+    return null;
+  }
+
   #reportCursor(target) {
     try {
       const el = target?.nodeType === 1 ? target : target?.parentElement;
@@ -152,7 +252,7 @@ export class AetherPageInfoChild extends JSWindowActorChild {
         }
         return;
       }
-      const linkEl = el.closest?.("a[href]");
+      const linkEl = this.#closestComposed(el, "a[href], area[href]");
       const hoverUrl = String(linkEl?.href || "");
       if (hoverUrl !== this.#lastHoverUrl) {
         this.#lastHoverUrl = hoverUrl;
@@ -162,14 +262,16 @@ export class AetherPageInfoChild extends JSWindowActorChild {
       let cursor = win ? String(win.getComputedStyle(el).cursor || "auto") : "auto";
       if (cursor === "auto") {
         if (
-          el.closest(
-            'a[href], button:not(:disabled), summary, [role="button"], select:not(:disabled), label[for], input[type="checkbox"]:not(:disabled), input[type="radio"]:not(:disabled), input[type="submit"]:not(:disabled), input[type="button"]:not(:disabled)'
+          this.#closestComposed(
+            el,
+            'a[href], area[href], button:not(:disabled), summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], select:not(:disabled), label[for], input[type="checkbox"]:not(:disabled), input[type="radio"]:not(:disabled), input[type="submit"]:not(:disabled), input[type="button"]:not(:disabled)'
           )
         ) {
           cursor = "pointer";
         } else if (
-          el.closest(
-            'input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="range"]), textarea, [contenteditable="true"]'
+          this.#closestComposed(
+            el,
+            'input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="range"]), textarea, [contenteditable="true"], [contenteditable=""]'
           )
         ) {
           cursor = "text";

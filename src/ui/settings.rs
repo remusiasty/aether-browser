@@ -672,6 +672,40 @@ fn render_appearance_section(
                 .push(AppCommand::SetAppearanceMode(next_mode));
         }
 
+        if let Some(ref active_theme) = state.active_addon_theme {
+            let theme_id = active_theme.id.clone();
+            let theme_name = state
+                .extensions
+                .iter()
+                .find(|e| e.addon_type == "theme" && e.enabled)
+                .map(|e| e.name.as_str())
+                .unwrap_or_else(|| {
+                    if active_theme.id.is_empty() {
+                        "Active Mozilla Theme"
+                    } else {
+                        active_theme.id.as_str()
+                    }
+                })
+                .to_owned();
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                ui.caption(&format!(
+                    "Mozilla Theme active: {theme_name} (pick any mode above or click Reset to revert)"
+                ));
+                ui.spacer();
+                if !theme_id.is_empty()
+                    && ui
+                        .add(Button::new("Reset Theme").small().static_press())
+                        .clicked
+                {
+                    output.commands.push(AppCommand::SetExtensionEnabled {
+                        id: theme_id,
+                        enabled: false,
+                    });
+                }
+            });
+        }
+
         ui.horizontal(|ui| {
             ui.spacing = 8.0;
             ui.strong("Surface Backdrop");
@@ -932,6 +966,16 @@ fn render_appearance_section(
             });
         }
 
+        SettingsRow::new("Full-screen pages (Disable Liquid Glass page borders)")
+            .icon(Icon::Window, Color::rgb(0.24, 0.72, 0.58))
+            .show(ui, |ui| {
+                glass_changed |= ui
+                    .add(
+                        Toggle::new(&mut g.edge_to_edge_pages)
+                            .id(Id::new("aether-set-edge-to-edge-tgl")),
+                    )
+                    .changed();
+            });
         SettingsRow::new("Low-End / Battery Saver Mode (Disable heavy GPU glass shaders)")
             .icon(Icon::Flash, Color::rgb(0.92, 0.52, 0.18))
             .show(ui, |ui| {
@@ -2578,7 +2622,7 @@ fn render_extensions_section(
     glass_card(ui, props.glass_active, |ui| {
         ui.spacing = 10.0;
         ui.horizontal(|ui| {
-            ui.strong("Mozilla Gecko WebExtensions");
+            ui.strong("Mozilla Gecko WebExtensions & Themes");
             ui.spacer();
             if ui
                 .add(
@@ -2673,9 +2717,14 @@ fn render_extensions_section(
                         }
                         ui.scope(|ui| {
                             ui.spacing = 2.0;
+                            let kind_label = if ext.addon_type == "theme" {
+                                "Theme"
+                            } else {
+                                "Extension"
+                            };
                             ui.strong(&format!("{}  v{}", ext.name, ext.version));
                             ui.caption(&format!(
-                                "{} • {}",
+                                "{kind_label} • {} • {}",
                                 ext.id,
                                 if ext.temporarily_installed {
                                     "Unpacked (Session)"
@@ -2708,38 +2757,40 @@ fn render_extensions_section(
             );
             ui.horizontal(|ui| {
                 ui.spacing = 6.0;
-                if ui
-                    .add(
-                        Button::new(if is_pinned {
-                            "Pinned"
-                        } else {
-                            "Pin to Sidebar"
-                        })
-                        .icon(Icon::Pin)
-                        .small()
-                        .selected(is_pinned)
-                        .static_press(),
-                    )
-                    .clicked
-                {
-                    output
-                        .commands
-                        .push(AppCommand::ToggleExtensionPinned { id: ext.id.clone() });
-                }
-                if ext.enabled && ui.add(Button::new("Open").small().static_press()).clicked {
-                    output
-                        .commands
-                        .push(AppCommand::TriggerExtensionAction { id: ext.id.clone() });
-                }
-                if !ext.options_url.is_empty()
-                    && ui
-                        .add(Button::new("Options").small().static_press())
+                if ext.addon_type != "theme" {
+                    if ui
+                        .add(
+                            Button::new(if is_pinned {
+                                "Pinned"
+                            } else {
+                                "Pin to Sidebar"
+                            })
+                            .icon(Icon::Pin)
+                            .small()
+                            .selected(is_pinned)
+                            .static_press(),
+                        )
                         .clicked
-                {
-                    output.commands.push(AppCommand::NewTab {
-                        url: Some(ext.options_url.clone()),
-                        private_mode: false,
-                    });
+                    {
+                        output
+                            .commands
+                            .push(AppCommand::ToggleExtensionPinned { id: ext.id.clone() });
+                    }
+                    if ext.enabled && ui.add(Button::new("Open").small().static_press()).clicked {
+                        output
+                            .commands
+                            .push(AppCommand::TriggerExtensionAction { id: ext.id.clone() });
+                    }
+                    if !ext.options_url.is_empty()
+                        && ui
+                            .add(Button::new("Options").small().static_press())
+                            .clicked
+                    {
+                        output.commands.push(AppCommand::NewTab {
+                            url: Some(ext.options_url.clone()),
+                            private_mode: false,
+                        });
+                    }
                 }
                 ui.spacer();
                 if ui
@@ -4073,6 +4124,7 @@ mod tests {
             version: "9.5.0.2".to_owned(),
             description: "Download web videos".to_owned(),
             enabled: false,
+            addon_type: "extension".to_owned(),
             temporarily_installed: false,
             has_popup: true,
             options_url: String::new(),
@@ -4137,6 +4189,31 @@ mod tests {
             )),
             "Clicking extension toggle in Settings must emit SetExtensionEnabled(true), got {:?}",
             ext_enable_out.commands
+        );
+
+        // 7. Full-screen borderless pages toggle under CAT_APPEARANCE emits edge_to_edge_pages = true.
+        ctx.set(Id::new("aether-settings-category"), CAT_APPEARANCE);
+        for _ in 0..4 {
+            let _ = run_settings_frame(&mut ctx, &state, t, &[]);
+            t += 0.016;
+        }
+        let Some(edge_tgl_r) = find_control_rect(&ctx, "Full-screen pages", None) else {
+            anyhow::bail!("missing Full-screen pages toggle in CAT_APPEARANCE");
+        };
+        let edge_out = click(
+            &mut ctx,
+            &state,
+            &mut t,
+            edge_tgl_r.center(),
+            vec2(5.0, 0.0),
+        );
+        assert!(
+            edge_out.commands.iter().any(|c| matches!(
+                c,
+                AppCommand::UpdateGlassSettings(g) if g.edge_to_edge_pages
+            )),
+            "Clicking Full-screen pages toggle must emit UpdateGlassSettings(edge_to_edge_pages=true), got {:?}",
+            edge_out.commands
         );
         Ok(())
     }

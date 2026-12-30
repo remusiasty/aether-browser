@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+﻿#![allow(dead_code)]
 
 /// Canonical application name displayed across About, updater, and Windows registration.
 pub const APP_NAME: &str = "Aether Browser";
@@ -55,6 +55,12 @@ pub struct ChangelogEntry {
 
 /// Complete ordered release history (newest first).
 pub const CHANGELOG: &[ChangelogEntry] = &[
+    ChangelogEntry {
+        version: "0.1.1f-dev",
+        date: "2026-12-30",
+        title: "Input, Groups, Full-Screen Pages, MV3 Extensions & Themes",
+        notes: &["Fix Ctrl+A text selection across web inputs, shadow DOM, iframes, and UI fields"],
+    },
     ChangelogEntry {
         version: "0.1.1e-dev",
         date: "2026-12-30",
@@ -244,26 +250,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_v0_1_1e_dev_changelog_ordering_and_increments() {
-        assert_eq!(APP_VERSION, "0.1.1e-dev");
-        assert_eq!(CHANGELOG.len(), 9);
-        assert_eq!(CHANGELOG[0].version, "0.1.1e-dev");
-        assert_eq!(CHANGELOG[1].version, "0.1.1d-dev");
-        assert_eq!(CHANGELOG[2].version, "0.1.1c-dev");
-        assert_eq!(CHANGELOG[3].version, "0.1.1b-dev");
-        assert_eq!(CHANGELOG[4].version, "0.1.1a-dev");
-        assert_eq!(CHANGELOG[5].version, "0.1.1-fix");
-        assert_eq!(CHANGELOG[6].version, "0.1.1");
-        assert_eq!(CHANGELOG[7].version, "0.1.0-fix");
-        assert_eq!(CHANGELOG[8].version, "0.1.0");
-        assert_eq!(CHANGELOG[8].notes, &["Initial release"]);
+    fn exposes_v0_1_1f_dev_changelog_ordering_and_increments() {
+        assert_eq!(APP_VERSION, "0.1.1f-dev");
+        assert_eq!(CHANGELOG.len(), 10);
+        assert_eq!(CHANGELOG[0].version, "0.1.1f-dev");
+        assert_eq!(CHANGELOG[1].version, "0.1.1e-dev");
+        assert_eq!(CHANGELOG[2].version, "0.1.1d-dev");
+        assert_eq!(CHANGELOG[3].version, "0.1.1c-dev");
+        assert_eq!(CHANGELOG[4].version, "0.1.1b-dev");
+        assert_eq!(CHANGELOG[5].version, "0.1.1a-dev");
+        assert_eq!(CHANGELOG[6].version, "0.1.1-fix");
+        assert_eq!(CHANGELOG[7].version, "0.1.1");
+        assert_eq!(CHANGELOG[8].version, "0.1.0-fix");
+        assert_eq!(CHANGELOG[9].version, "0.1.0");
+        assert_eq!(CHANGELOG[9].notes, &["Initial release"]);
         let (recent, older) = split_changelog(CHANGELOG);
         assert_eq!(recent.len(), 2);
-        assert_eq!(recent[0].version, "0.1.1e-dev");
-        assert_eq!(recent[1].version, "0.1.1d-dev");
-        assert_eq!(older.len(), 7);
-        assert_eq!(older[0].version, "0.1.1c-dev");
-        assert_eq!(older[6].version, "0.1.0");
+        assert_eq!(recent[0].version, "0.1.1f-dev");
+        assert_eq!(recent[1].version, "0.1.1e-dev");
+        assert_eq!(older.len(), 8);
+        assert_eq!(older[0].version, "0.1.1d-dev");
+        assert_eq!(older[7].version, "0.1.0");
 
         assert_eq!(next_patch_version("0.1.0").as_deref(), Some("0.1.1"));
         assert_eq!(next_patch_version("0.1.1-fix").as_deref(), Some("0.1.2"));
@@ -298,7 +305,8 @@ mod tests {
         assert!(is_newer_version("0.1.1c-dev", "0.1.1b-dev"));
         assert!(is_newer_version("0.1.1d-dev", "0.1.1c-dev"));
         assert!(is_newer_version("0.1.1e-dev", "0.1.1d-dev"));
-        assert!(is_newer_version("0.1.2", "0.1.1e-dev"));
+        assert!(is_newer_version("0.1.1f-dev", "0.1.1e-dev"));
+        assert!(is_newer_version("0.1.2", "0.1.1f-dev"));
         assert!(is_newer_version("0.1.1-fix", "0.1.1"));
         assert!(is_newer_version("0.1.1", "0.1.0-fix"));
         assert!(is_newer_version("0.1.0-fix", "0.1.0"));

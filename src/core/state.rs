@@ -62,6 +62,16 @@ pub struct DevToolsPaneState {
     pub split_ratio: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ActiveAddonTheme {
+    pub id: String,
+    pub frame_color: String,
+    pub toolbar_color: String,
+    pub text_color: String,
+    pub accent_color: String,
+    pub is_dark: Option<bool>,
+}
+
 /// Central application state owned strictly by Rust.
 pub struct AppState {
     pub profile: BrowserProfile,
@@ -87,6 +97,7 @@ pub struct AppState {
     pub devtools: Option<DevToolsPaneState>,
     pub extensions: Vec<ExtensionInfo>,
     pub extension_error: Option<String>,
+    pub active_addon_theme: Option<ActiveAddonTheme>,
     pub active_extension_popup: Option<ActiveExtensionPopup>,
     pub page_context_menu: Option<PageContextMenuState>,
     pub gecko_prefs: Vec<GeckoPrefInfo>,

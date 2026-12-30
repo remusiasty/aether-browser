@@ -129,6 +129,7 @@ pub struct BrowserViewportProps<'a> {
     pub hover_url: &'a str,
     pub glass_active: bool,
     pub overlays_open: bool,
+    pub edge_to_edge: bool,
     pub blocked_rects: &'a [Rect],
 }
 
@@ -176,7 +177,11 @@ pub fn render_browser_viewport(
     let mut app_cmds = Vec::new();
     let layer = ctx.layer(Id::new("gecko-viewport-layer"), Order::Content);
     let viewport_id = Id::new("gecko-viewport-surface");
-    let corner = Corner::Radius(20.0);
+    let corner = if props.edge_to_edge {
+        Corner::Radius(0.0)
+    } else {
+        Corner::Radius(20.0)
+    };
 
     let is_crashed = props.load_state == TabLoadState::Crashed;
     let is_load_err = props.load_state == TabLoadState::Error && props.last_error.is_some();
@@ -250,7 +255,9 @@ pub fn render_browser_viewport(
                 p.fill(bar_r, Corner::Capsule, load_col);
             }
         }
-        p.stroke(vp_rect, corner, 1.0, border_col);
+        if !props.edge_to_edge {
+            p.stroke(vp_rect, corner, 1.0, border_col);
+        }
     }
 
     if !props.hover_url.is_empty() && vp_rect.width() > 140.0 && vp_rect.height() > 60.0 {
@@ -1586,11 +1593,17 @@ fn forward_gecko_input_common(
         }
         let keys = ctx.input.keys.clone();
         let typed = ctx.input.text.clone();
+        let space_from_keys = keys
+            .iter()
+            .any(|(k, m)| *k == Key::Space && !m.command && !m.ctrl && !m.alt);
         for (k, m) in keys {
-            if m.command && matches!(k, Key::Char('c' | 'x' | 'a')) {
+            if (m.command || m.ctrl)
+                && !m.alt
+                && matches!(k, Key::Char('c' | 'C' | 'x' | 'X' | 'a' | 'A'))
+            {
                 let action = match k {
-                    Key::Char('c') => "copy",
-                    Key::Char('x') => "cut",
+                    Key::Char('c' | 'C') => "copy",
+                    Key::Char('x' | 'X') => "cut",
                     _ => "select_all",
                 };
                 cmds.push(EngineCommand::ClipboardAction {
@@ -1622,7 +1635,12 @@ fn forward_gecko_input_common(
             });
         }
         if !typed.is_empty() && !ctx.input.modifiers.command && !ctx.input.modifiers.alt {
+            let mut skipped_space = false;
             for ch in typed.chars().filter(|c| !c.is_control()) {
+                if ch == ' ' && space_from_keys && !skipped_space {
+                    skipped_space = true;
+                    continue;
+                }
                 let s = ch.to_string();
                 cmds.push(EngineCommand::KeyEvent {
                     session_id: sid.to_owned(),
@@ -1822,5 +1840,99 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn viewport_space_deduplicates_typed_space_and_ctrl_a_emits_select_all() {
+        use rust_glass::input::{Event, Modifiers};
+
+        let mut ctx = Context::new();
+        let vp_rect = rect(0.0, 0.0, 900.0, 640.0);
+        let mut cache = SessionImageCache::default();
+        #[cfg(target_os = "windows")]
+        let mut dxgi = DxgiFrameImporter::default();
+        let surface_id = Id::new("gecko-viewport-surface");
+
+        // Frame 1: focus viewport
+        ctx.begin_frame(vec2(900.0, 640.0), 1.0, 0.1, &[]);
+        ctx.set_focus(Some(surface_id));
+        ctx.end_frame();
+
+        // Frame 2: single Spacebar press emits Key::Space + Text(" ") in winit; forward only one KeyEvent pair.
+        let space_events = [Event::Key(Key::Space), Event::Text(" ".to_owned())];
+        ctx.begin_frame(vec2(900.0, 640.0), 1.0, 0.12, &space_events);
+        let (cmds, _, _) = render_browser_viewport(
+            &mut ctx,
+            BrowserViewportProps {
+                rect: vp_rect,
+                engine_status: &EngineStatus::Running {
+                    gecko_version: "153.0".to_owned(),
+                },
+                current_frame: None,
+                load_state: TabLoadState::Idle,
+                last_error: None,
+                page_url: Some("https://example.org"),
+                session_id: Some("tab-1"),
+                is_loading: false,
+                hover_cursor: "default",
+                hover_url: "",
+                glass_active: true,
+                overlays_open: false,
+                edge_to_edge: true,
+                blocked_rects: &[],
+            },
+            &mut cache,
+            #[cfg(target_os = "windows")]
+            &mut dxgi,
+        );
+        ctx.end_frame();
+        let key_cmds: Vec<_> = cmds
+            .iter()
+            .filter(|c| matches!(c, EngineCommand::KeyEvent { .. }))
+            .collect();
+        assert_eq!(
+            key_cmds.len(),
+            2,
+            "Single Spacebar press must emit exactly one Down+Up KeyEvent pair (got {key_cmds:?})"
+        );
+
+        // Frame 3: Ctrl+A emits ClipboardAction { action: "select_all" }.
+        let ctrl_mods = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::default()
+        };
+        let ctrl_a_events = [Event::Modifiers(ctrl_mods), Event::Key(Key::Char('a'))];
+        ctx.begin_frame(vec2(900.0, 640.0), 1.0, 0.14, &ctrl_a_events);
+        let (cmds_a, _, _) = render_browser_viewport(
+            &mut ctx,
+            BrowserViewportProps {
+                rect: vp_rect,
+                engine_status: &EngineStatus::Running {
+                    gecko_version: "153.0".to_owned(),
+                },
+                current_frame: None,
+                load_state: TabLoadState::Idle,
+                last_error: None,
+                page_url: Some("https://example.org"),
+                session_id: Some("tab-1"),
+                is_loading: false,
+                hover_cursor: "text",
+                hover_url: "",
+                glass_active: false,
+                overlays_open: false,
+                edge_to_edge: false,
+                blocked_rects: &[],
+            },
+            &mut cache,
+            #[cfg(target_os = "windows")]
+            &mut dxgi,
+        );
+        ctx.end_frame();
+        assert!(cmds_a.iter().any(|c| matches!(
+            c,
+            EngineCommand::ClipboardAction { session_id, action }
+                if session_id == "tab-1" && action == "select_all"
+        )));
     }
 }

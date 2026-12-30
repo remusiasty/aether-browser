@@ -618,11 +618,15 @@ pub fn render_extensions_action_rows(
     pinned_extensions: &[String],
     commands: &mut Vec<AppCommand>,
 ) {
-    if extensions.is_empty() {
+    let action_exts: Vec<&ExtensionInfo> = extensions
+        .iter()
+        .filter(|e| e.addon_type != "theme")
+        .collect();
+    if action_exts.is_empty() {
         ui.caption("No user extensions installed yet. Browse AMO Store or load .xpi / unpacked extensions.");
         return;
     }
-    for ext in extensions {
+    for ext in action_exts {
         let is_pinned = pinned_extensions.contains(&ext.id);
         let mut en = ext.enabled;
         let row_w = ui.available_width().max(260.0);
@@ -853,6 +857,7 @@ mod tests {
             version: "9.0.0".to_owned(),
             description: String::new(),
             enabled: true,
+            addon_type: "extension".to_owned(),
             temporarily_installed: false,
             has_popup: true,
             options_url: String::new(),
@@ -1029,6 +1034,7 @@ mod tests {
             version: "9.5.0.2".to_owned(),
             description: String::new(),
             enabled: false,
+            addon_type: "extension".to_owned(),
             temporarily_installed: false,
             has_popup: true,
             options_url: String::new(),

@@ -83,12 +83,15 @@ try {
         DOMLinkChanged: {},
         DOMContentLoaded: {},
         pageshow: {},
-        mousemove: {},
+        mousemove: { capture: true },
+        mouseout: { capture: true },
         mouseleave: {},
+        click: { capture: true },
+        auxclick: { capture: true },
         contextmenu: { mozSystemGroup: true },
       },
     },
-    messageManagerGroups: ["browsers"],
+    messageManagerGroups: ["browsers", "webext-browsers"],
     allFrames: true,
   });
 } catch (e) {}
@@ -224,6 +227,7 @@ function serializeAddon(addon) {
     version: String(addon.version || "0.0.0"),
     description: String(addon.description || ""),
     enabled: Boolean(activeInManager || (!addon.userDisabled && !addon.appDisabled && policyReady)),
+    addon_type: String(addon.type || "extension"),
     temporarily_installed: !!addon.temporarilyInstalled,
     has_popup: hasPopup,
     options_url: resolvedOptions,
@@ -252,7 +256,8 @@ async function waitForAddonPolicyReady(extId, timeoutMs = 1500) {
     try {
       const policy = WebExtensionPolicy?.getByID?.(id);
       const ext = policy?.extension || getLiveExtension(id);
-      if ((policy?.active || ext?.policy?.active) && ext?.manifest) {
+      if ((policy?.active || ext?.policy?.active) && (ext?.manifest || ext?.type === "theme")) {
+        await ensureMv3HostPermissions(id);
         return true;
       }
       if (AddonManager) {
@@ -267,7 +272,86 @@ async function waitForAddonPolicyReady(extId, timeoutMs = 1500) {
   return false;
 }
 
-function onExtensionManagementReady() {
+async function ensureMv3HostPermissions(extId) {
+  try {
+    const id = String(extId || "");
+    if (!id) {
+      return;
+    }
+    const ext = getLiveExtension(id);
+    if (!ext || ext.type !== "extension" || !ext.originControls) {
+      return;
+    }
+    const origins =
+      typeof ext.getManifestOrigins === "function" ? ext.getManifestOrigins() : [];
+    if (!Array.isArray(origins) || origins.length === 0) {
+      return;
+    }
+    const { ExtensionPermissions } = ChromeUtils.importESModule(
+      "resource://gre/modules/ExtensionPermissions.sys.mjs"
+    );
+    const current = await ExtensionPermissions.get(id);
+    const existingOrigins = new Set(Array.isArray(current?.origins) ? current.origins : []);
+    const missing = origins.filter((o) => !existingOrigins.has(o));
+    if (missing.length > 0) {
+      await ExtensionPermissions.add(id, { permissions: [], origins: missing }, ext);
+    }
+  } catch (_e) {}
+}
+
+let cachedLightweightThemeManager = null;
+function getLightweightThemeManager() {
+  if (!cachedLightweightThemeManager) {
+    try {
+      ({ LightweightThemeManager: cachedLightweightThemeManager } = ChromeUtils.importESModule(
+        "resource://gre/modules/LightweightThemeManager.sys.mjs"
+      ));
+    } catch (_e) {}
+  }
+  return cachedLightweightThemeManager;
+}
+
+function emitThemeStyling(lwtData) {
+  try {
+    const t = lwtData?.theme || null;
+    if (!t) {
+      sendEvent({
+        event: "theme_updated",
+        active: false,
+        id: "",
+        frame_color: "",
+        toolbar_color: "",
+        text_color: "",
+        accent_color: "",
+        is_dark: null,
+      });
+      return;
+    }
+    let isDark = null;
+    if (t.color_scheme === "dark") {
+      isDark = true;
+    } else if (t.color_scheme === "light") {
+      isDark = false;
+    }
+    sendEvent({
+      event: "theme_updated",
+      active: true,
+      id: String(t.id || ""),
+      frame_color: String(t.accentcolor || t.frame || ""),
+      toolbar_color: String(t.toolbarColor || t.toolbar || ""),
+      text_color: String(t.textcolor || t.tab_background_text || t.toolbar_text || ""),
+      accent_color: String(
+        t.icon_attention_color || t.tab_line || t.tab_loading || t.button_background_active || ""
+      ),
+      is_dark: isDark,
+    });
+  } catch (_e) {}
+}
+
+function onExtensionManagementReady(_type, extension) {
+  if (extension?.id) {
+    ensureMv3HostPermissions(extension.id).catch(() => {});
+  }
   emitExtensionsList();
   scheduleExtensionsRefresh(120);
 }
@@ -277,7 +361,7 @@ async function emitExtensionsList() {
     return;
   }
   try {
-    const addons = await AddonManager.getAddonsByTypes(["extension"]);
+    const addons = await AddonManager.getAddonsByTypes(["extension", "theme"]);
     sendEvent({
       event: "extensions_updated",
       extensions: addons
@@ -317,8 +401,14 @@ async function installExtensionFromPath(rawPath) {
     }
     if (file.isDirectory()) {
       const addon = await AddonManager.installTemporaryAddon(file);
+      if (addon?.type === "theme" && addon.userDisabled && !addon.appDisabled) {
+        try {
+          await addon.enable();
+        } catch (_e) {}
+      }
       if (addon?.id) {
         await waitForAddonPolicyReady(addon.id, 1500);
+        await ensureMv3HostPermissions(addon.id);
       }
     } else {
       const install = await AddonManager.getInstallForFile(file, "application/x-xpinstall");
@@ -330,9 +420,20 @@ async function installExtensionFromPath(rawPath) {
         return;
       }
       const installed = await install.install();
-      const installedId = installed?.id || install?.addon?.id;
+      const installedAddon = installed || install?.addon;
+      if (
+        installedAddon?.type === "theme" &&
+        installedAddon.userDisabled &&
+        !installedAddon.appDisabled
+      ) {
+        try {
+          await installedAddon.enable();
+        } catch (_e) {}
+      }
+      const installedId = installedAddon?.id;
       if (installedId) {
         await waitForAddonPolicyReady(installedId, 1500);
+        await ensureMv3HostPermissions(installedId);
       }
     }
     await emitExtensionsList();
@@ -1220,9 +1321,20 @@ function handleCommand(cmd) {
               } else {
                 await addon.enable();
                 await waitForAddonPolicyReady(cmd.id, 1500);
+                await ensureMv3HostPermissions(cmd.id);
+                if (addon.type === "theme") {
+                  const lwt = getLightweightThemeManager();
+                  if (lwt?.fallbackThemeData?.theme) {
+                    emitThemeStyling(lwt.fallbackThemeData);
+                  }
+                }
               }
             } else {
               await addon.disable();
+              if (addon.type === "theme") {
+                const lwt = getLightweightThemeManager();
+                emitThemeStyling(lwt?.fallbackThemeData?.theme ? lwt.fallbackThemeData : null);
+              }
             }
           } else {
             sendEvent({
@@ -2189,7 +2301,9 @@ const addonEventListener = {
   onEnabled(addon) {
     emitExtensionsList();
     if (addon?.id) {
-      waitForAddonPolicyReady(addon.id, 1500).then(() => emitExtensionsList());
+      waitForAddonPolicyReady(addon.id, 1500)
+        .then(() => ensureMv3HostPermissions(addon.id))
+        .then(() => emitExtensionsList());
     }
   },
   onDisabled() {
@@ -2202,8 +2316,13 @@ const addonEventListener = {
 
 const addonInstallListener = {
   onInstallEnded(_install, addon) {
+    if (addon?.type === "theme" && addon.userDisabled && !addon.appDisabled) {
+      addon.enable().catch(() => {});
+    }
     if (addon?.id) {
-      waitForAddonPolicyReady(addon.id, 2000).then(() => emitExtensionsList());
+      waitForAddonPolicyReady(addon.id, 2000)
+        .then(() => ensureMv3HostPermissions(addon.id))
+        .then(() => emitExtensionsList());
     } else {
       scheduleExtensionsRefresh(120);
     }
@@ -2234,13 +2353,26 @@ const clipboardObserver = {
   },
 };
 
+const themeUpdateObserver = {
+  observe(subject, topic) {
+    if (topic !== "lightweight-theme-styling-update") {
+      return;
+    }
+    const obj = subject?.wrappedJSObject || subject;
+    emitThemeStyling(obj);
+  },
+};
+
 const addonInstallObserver = {
   observe(subject, topic) {
     try {
       const obj = subject?.wrappedJSObject || subject;
       if (topic === "webextension-permission-prompt") {
-        obj?.info?.resolve?.();
-        obj?.resolve?.();
+        obj?.info?.resolve?.(true);
+        obj?.resolve?.(true);
+      } else if (topic === "webextension-optional-permission-prompt") {
+        obj?.resolve?.(true);
+        scheduleExtensionsRefresh(80);
       } else if (topic === "webextension-install-notify") {
         obj?.callback?.();
         scheduleExtensionsRefresh(80);
@@ -2359,10 +2491,19 @@ window.addEventListener(
           );
       } catch (e) {}
       Services.obs.addObserver(addonInstallObserver, "webextension-permission-prompt");
+      Services.obs.addObserver(addonInstallObserver, "webextension-optional-permission-prompt");
       Services.obs.addObserver(addonInstallObserver, "webextension-install-notify");
       Services.obs.addObserver(addonInstallObserver, "addon-install-confirmation");
       Services.obs.addObserver(addonInstallObserver, "addon-install-blocked");
       Services.obs.addObserver(addonInstallObserver, "addon-install-failed");
+      Services.obs.addObserver(themeUpdateObserver, "lightweight-theme-styling-update");
+      try {
+        Services.prefs.setBoolPref("extensions.manifestV3.enabled", true);
+        Services.prefs.setBoolPref("extensions.originControls.grantByDefault", true);
+        Services.prefs.setBoolPref("extensions.dnr.enabled", true);
+        Services.prefs.setBoolPref("extensions.dnr.feedback", true);
+        Services.prefs.setBoolPref("extensions.quarantinedDomains.enabled", false);
+      } catch (_e) {}
       try {
         // Ensure Mozilla's parent-side WebAPIPromiseRequest / mozAddonManager handler is active in -app mode.
         Cc["@mozilla.org/addons/integration;1"].getService(Ci.nsIObserver);
@@ -2433,6 +2574,12 @@ window.addEventListener(
         gecko_version: Services.appinfo.platformVersion || "153",
       });
       emitExtensionsList();
+      try {
+        const lwt = getLightweightThemeManager();
+        if (lwt?.fallbackThemeData?.theme) {
+          emitThemeStyling(lwt.fallbackThemeData);
+        }
+      } catch (_e) {}
     } catch (err) {
       dump(`AetherGecko host startup error: ${err}\n`);
     }
@@ -2450,10 +2597,12 @@ window.addEventListener("unload", () => {
     Services.obs.removeObserver(permissionPromptObserver, "aether-permission-prompt");
     Services.obs.removeObserver(clipboardObserver, "aether-clipboard-set");
     Services.obs.removeObserver(addonInstallObserver, "webextension-permission-prompt");
+    Services.obs.removeObserver(addonInstallObserver, "webextension-optional-permission-prompt");
     Services.obs.removeObserver(addonInstallObserver, "webextension-install-notify");
     Services.obs.removeObserver(addonInstallObserver, "addon-install-confirmation");
     Services.obs.removeObserver(addonInstallObserver, "addon-install-blocked");
     Services.obs.removeObserver(addonInstallObserver, "addon-install-failed");
+    Services.obs.removeObserver(themeUpdateObserver, "lightweight-theme-styling-update");
     if (AddonManager) {
       AddonManager.removeAddonListener(addonEventListener);
       AddonManager.removeInstallListener(addonInstallListener);

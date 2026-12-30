@@ -138,17 +138,23 @@ pub fn create_tab_group(
     if let Some(tab_id) = initial_tab_id
         && let Some(tab) = tabs.iter_mut().find(|t| t.id == tab_id)
     {
+        tab.pinned = false;
+        tab.workspace_id = group.workspace_id.clone();
         tab.group_id = Some(group.id.clone());
     }
     groups.push(group.clone());
+    prune_empty_groups(groups, tabs);
     group
 }
 
-/// Remove tab groups that no longer contain any tabs.
+/// Remove tab groups that no longer contain any unpinned tabs in their workspace.
 pub fn prune_empty_groups(groups: &mut Vec<TabGroup>, tabs: &[Tab]) {
     groups.retain(|g| {
-        tabs.iter()
-            .any(|t| t.group_id.as_deref() == Some(g.id.as_str()))
+        tabs.iter().any(|t| {
+            !t.pinned
+                && t.workspace_id == g.workspace_id
+                && t.group_id.as_deref() == Some(g.id.as_str())
+        })
     });
 }
 
@@ -198,6 +204,7 @@ pub fn group_tabs_via_drop(
 
     if let Some(dragged) = tabs.iter_mut().find(|t| t.id == dragged_id) {
         dragged.group_id = Some(group_id.clone());
+        prune_empty_groups(groups, tabs);
         return Some(group_id);
     }
     None
@@ -311,6 +318,49 @@ mod tests {
         let _ = close_tab(&mut tabs, &mut closed, 0, "a");
         prune_empty_groups(&mut groups, &tabs);
         assert!(groups.is_empty());
+
+        // Pinning the last tab in a group must also prune that empty group cleanly.
+        let mut t_grouped = Tab::new("g1".to_owned(), "https://example.org".to_owned(), false);
+        t_grouped.group_id = Some("grp-pin".to_owned());
+        let mut pin_tabs = vec![t_grouped];
+        let mut pin_groups = vec![TabGroup {
+            id: "grp-pin".to_owned(),
+            title: "Work".to_owned(),
+            color_hex: "#60A5FA".to_owned(),
+            collapsed: false,
+            workspace_id: "default".to_owned(),
+        }];
+        let _ = toggle_pin_tab(&mut pin_tabs, "g1");
+        prune_empty_groups(&mut pin_groups, &pin_tabs);
+        assert!(
+            pin_groups.is_empty(),
+            "Pinning last tab of a group must prune the empty group"
+        );
+
+        // Dragging the last tab out of one group into another must also delete the emptied group.
+        let mut drag_tabs = vec![
+            Tab::new("d1".to_owned(), "https://a.example".to_owned(), false),
+            Tab::new("d2".to_owned(), "https://b.example".to_owned(), false),
+        ];
+        drag_tabs[0].group_id = Some("grp-old".to_owned());
+        let mut drag_groups = vec![TabGroup {
+            id: "grp-old".to_owned(),
+            title: "Old".to_owned(),
+            color_hex: "#60A5FA".to_owned(),
+            collapsed: false,
+            workspace_id: "default".to_owned(),
+        }];
+        let new_gid = group_tabs_via_drop(&mut drag_groups, &mut drag_tabs, "d1", "d2");
+        assert!(
+            new_gid.is_some(),
+            "drop onto ungrouped tab creates a fresh group"
+        );
+        assert!(
+            !drag_groups.iter().any(|g| g.id == "grp-old"),
+            "Empty source group must be deleted after moving its only tab"
+        );
+        assert_eq!(drag_groups.len(), 1);
+        assert_eq!(Some(drag_groups[0].id.as_str()), new_gid.as_deref());
     }
 
     #[test]

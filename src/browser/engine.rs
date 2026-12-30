@@ -3906,6 +3906,578 @@ browser.runtime.onInstalled.addListener(() => {
         Ok(())
     }
 
+    #[test]
+    fn gecko_input_ctrl_a_ctrl_click_cursor_pointer_work() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-input-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let body = format!(
+            r#"<!doctype html><html><head><title>INPUT_INIT</title></head>
+<body style="margin:0;height:2000px;">
+<a id="lnk" href="http://127.0.0.1:{port}/opened" style="position:fixed;left:20px;top:20px;width:280px;height:44px;display:block;background:#334;">Open Link</a>
+<input id="inp" type="text" value="hello aether" style="position:fixed;left:20px;top:90px;width:280px;height:40px;font-size:16px;" />
+<script>
+const inp = document.getElementById('inp');
+inp.addEventListener('select', () => {{
+  if (inp.selectionStart === 0 && inp.selectionEnd === inp.value.length) {{
+    document.title = 'ALL_SELECTED';
+  }}
+}});
+setInterval(() => {{
+  if (document.activeElement === inp && inp.selectionStart === 0 && inp.selectionEnd === inp.value.length) {{
+    document.title = 'ALL_SELECTED';
+  }}
+}}, 40);
+</script>
+</body></html>"#
+        );
+        let html = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut sock = stream;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(html.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+        let mut ready = false;
+        let ready_dl = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < ready_dl {
+            if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "inp-tab-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        host.send(EngineCommand::SetActive {
+            session_id: "inp-tab-1".to_owned(),
+            active: true,
+        })?;
+
+        let mut loaded = false;
+        let load_dl = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < load_dl {
+            if let Ok(EngineEvent::LoadingChanged {
+                session_id,
+                is_loading: false,
+            }) = rx.try_recv()
+                && session_id == "inp-tab-1"
+            {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(loaded, "Test page failed to load");
+        std::thread::sleep(Duration::from_millis(250));
+
+        // 1. Hover over link -> pointer cursor + hover URL, then Ctrl+LMB -> OpenTabRequested.
+        host.send(EngineCommand::MouseMove {
+            session_id: "inp-tab-1".to_owned(),
+            x: 120.0,
+            y: 40.0,
+            modifiers: 0,
+        })?;
+        let mut saw_pointer = false;
+        let mut saw_hover = false;
+        let cur_dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < cur_dl && !(saw_pointer && saw_hover) {
+            match rx.try_recv() {
+                Ok(EngineEvent::CursorChanged { session_id, cursor })
+                    if session_id == "inp-tab-1" && cursor == "pointer" =>
+                {
+                    saw_pointer = true;
+                }
+                Ok(EngineEvent::HoverUrlChanged { session_id, url })
+                    if session_id == "inp-tab-1" && url.contains("/opened") =>
+                {
+                    saw_hover = true;
+                }
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(
+            saw_pointer && saw_hover,
+            "Expected pointer cursor & hover URL over link (pointer={saw_pointer}, hover={saw_hover})"
+        );
+
+        host.send(EngineCommand::MouseButton {
+            session_id: "inp-tab-1".to_owned(),
+            button: MouseButtonKind::Left,
+            action: ButtonAction::Down,
+            x: 120.0,
+            y: 40.0,
+            modifiers: 2, // Ctrl
+        })?;
+        host.send(EngineCommand::MouseButton {
+            session_id: "inp-tab-1".to_owned(),
+            button: MouseButtonKind::Left,
+            action: ButtonAction::Up,
+            x: 120.0,
+            y: 40.0,
+            modifiers: 2,
+        })?;
+        let mut saw_new_tab = false;
+        let nt_dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < nt_dl {
+            if let Ok(EngineEvent::OpenTabRequested { url, .. }) = rx.try_recv()
+                && url.contains("/opened")
+            {
+                saw_new_tab = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_new_tab, "Ctrl+LMB on link must emit OpenTabRequested");
+
+        // 2. Click inside <input> at (120, 108) then send select_all -> ALL_SELECTED.
+        host.send(EngineCommand::MouseButton {
+            session_id: "inp-tab-1".to_owned(),
+            button: MouseButtonKind::Left,
+            action: ButtonAction::Down,
+            x: 120.0,
+            y: 108.0,
+            modifiers: 0,
+        })?;
+        host.send(EngineCommand::MouseButton {
+            session_id: "inp-tab-1".to_owned(),
+            button: MouseButtonKind::Left,
+            action: ButtonAction::Up,
+            x: 120.0,
+            y: 108.0,
+            modifiers: 0,
+        })?;
+        std::thread::sleep(Duration::from_millis(120));
+        host.send(EngineCommand::ClipboardAction {
+            session_id: "inp-tab-1".to_owned(),
+            action: "select_all".to_owned(),
+        })?;
+        let mut selected_all = false;
+        let sel_dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < sel_dl {
+            if let Ok(EngineEvent::TitleChanged { session_id, title }) = rx.try_recv()
+                && session_id == "inp-tab-1"
+                && title == "ALL_SELECTED"
+            {
+                selected_all = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            selected_all,
+            "select_all inside web <input> must select all text"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn gecko_mv3_dnr_scripting_optional_perms_and_theme_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile_dir =
+            std::env::temp_dir().join(format!("aether-gecko-ubol-it-{}", uuid::Uuid::new_v4()));
+        let Ok(paths) = discover_gecko_runtime(&profile_dir) else {
+            return Ok(());
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let page_body = format!(
+            "<!doctype html><html><head><title>DNR_BEFORE</title><script src='http://127.0.0.1:{port}/blocked.js'></script></head><body>OK</body></html>"
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(8) {
+                let mut sock = stream;
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (ctype, body) = if req.contains("GET /blocked.js") {
+                    (
+                        "application/javascript",
+                        "window.__dnrWasNotBlocked = true;",
+                    )
+                } else {
+                    ("text/html; charset=utf-8", page_body.as_str())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let ext_dir = profile_dir.join("ubol-like-mv3");
+        std::fs::create_dir_all(&ext_dir)?;
+        let ext_id = "aether-ubol-sim@example.org";
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            format!(
+                r#"{{
+  "manifest_version": 3,
+  "name": "uBOL Sim MV3",
+  "version": "1.0",
+  "browser_specific_settings": {{ "gecko": {{ "id": "{ext_id}" }} }},
+  "permissions": ["declarativeNetRequest", "scripting", "tabs", "activeTab"],
+  "optional_permissions": ["webNavigation"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "declarative_net_request": {{
+    "rule_resources": [{{
+      "id": "ruleset_1",
+      "enabled": true,
+      "path": "rules.json"
+    }}]
+  }},
+  "action": {{ "default_title": "Run uBOL Sim", "default_popup": "popup.html" }}
+}}"#
+            ),
+        )?;
+        std::fs::write(
+            ext_dir.join("rules.json"),
+            r#"[{
+  "id": 1,
+  "priority": 1,
+  "action": { "type": "block" },
+  "condition": { "urlFilter": "/blocked.js", "resourceTypes": ["script"] }
+}]"#,
+        )?;
+        std::fs::write(
+            ext_dir.join("popup.html"),
+            "<!doctype html><html><head><title>POP</title></head><body style='margin:0;width:360px;height:240px'><button id='go' style='display:block;width:240px;height:120px;cursor:pointer'>Enable Full Filter</button><script src='popup.js'></script></body></html>",
+        )?;
+        std::fs::write(
+            ext_dir.join("popup.js"),
+            r#"document.getElementById('go').addEventListener('click', async () => {
+  try {
+    document.title = "MV3_STEP=1_CLICKED";
+    const permReq = chrome.permissions.request({ permissions: ["webNavigation"] });
+    const [permGranted, us, tabs] = await Promise.all([
+      permReq,
+      chrome.action.getUserSettings(),
+      chrome.tabs.query({ active: true, currentWindow: true }),
+    ]);
+    const tab = tabs && tabs[0];
+    document.title = "MV3_STEP=2_PERM=" + permGranted + "_US=" + Boolean(us && us.isOnToolbar);
+    if (tab && us && us.isOnToolbar === true && permGranted === true) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          document.title = window.__dnrWasNotBlocked ? "DNR_LEAKED" : "DNR_SCRIPT_PERM_OK";
+        }
+      });
+      document.title = "MV3_STEP=3_DONE";
+    }
+  } catch (e) {
+    document.title = "MV3_SIM_ERR=" + e;
+  }
+});"#,
+        )?;
+
+        let theme_dir = profile_dir.join("sample-theme");
+        std::fs::create_dir_all(&theme_dir)?;
+        let theme_id = "aether-test-theme@example.org";
+        std::fs::write(
+            theme_dir.join("manifest.json"),
+            format!(
+                r##"{{
+  "manifest_version": 2,
+  "name": "Aether Night Blue",
+  "version": "1.0",
+  "browser_specific_settings": {{ "gecko": {{ "id": "{theme_id}" }} }},
+  "theme": {{
+    "colors": {{
+      "frame": "#1a2238",
+      "toolbar": "#253050",
+      "tab_background_text": "#f1f5f9",
+      "icons_attention": "#38bdf8"
+    }},
+    "properties": {{
+      "color_scheme": "dark"
+    }}
+  }}
+}}"##
+            ),
+        )?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut host = GeckoEngineHost::spawn(&paths, tx)?;
+        let mut ready = false;
+        let ready_dl = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < ready_dl {
+            if let Ok(EngineEvent::Ready { .. }) = rx.try_recv() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "Gecko failed to emit Ready");
+
+        // Install MV3 DNR + Scripting extension
+        host.send(EngineCommand::InstallExtension {
+            path: ext_dir.to_string_lossy().into_owned(),
+        })?;
+        let mut ext_installed = false;
+        let ext_dl = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < ext_dl {
+            match rx.try_recv() {
+                Ok(EngineEvent::ExtensionsUpdated { extensions })
+                    if extensions.iter().any(|e| e.id == ext_id && e.enabled) =>
+                {
+                    ext_installed = true;
+                    break;
+                }
+                Ok(EngineEvent::ExtensionError { message }) => {
+                    return Err(format!("MV3 install error: {message}").into());
+                }
+                _ => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        assert!(ext_installed, "uBOL Sim MV3 failed to install");
+
+        host.send(EngineCommand::CreateSession {
+            session_id: "ubol-tab-1".to_owned(),
+            width: 800,
+            height: 600,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(format!("http://127.0.0.1:{port}/")),
+            is_extension_popup: false,
+            extension_id: None,
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        host.send(EngineCommand::SetActive {
+            session_id: "ubol-tab-1".to_owned(),
+            active: true,
+        })?;
+        let mut loaded = false;
+        let ld_dl = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < ld_dl {
+            if let Ok(EngineEvent::LoadingChanged {
+                session_id,
+                is_loading: false,
+            }) = rx.try_recv()
+                && session_id == "ubol-tab-1"
+            {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(loaded);
+        std::thread::sleep(Duration::from_millis(200));
+
+        host.send(EngineCommand::TriggerExtensionAction {
+            id: ext_id.to_owned(),
+        })?;
+        let mut pop_url = None;
+        let pop_dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < pop_dl {
+            if let Ok(EngineEvent::ExtensionPopupOpen {
+                extension_id, url, ..
+            }) = rx.try_recv()
+                && extension_id == ext_id
+            {
+                pop_url = Some(url);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let pop_url = pop_url.ok_or("Expected popup URL")?;
+        host.send(EngineCommand::CreateSession {
+            session_id: "ubol-pop-1".to_owned(),
+            width: 440,
+            height: 560,
+            private_mode: false,
+            user_context_id: 0,
+            initial_url: Some(pop_url),
+            is_extension_popup: true,
+            extension_id: Some(ext_id.to_owned()),
+            dark_mode: true,
+            adopted_browser_id: None,
+        })?;
+        let mut pop_loaded = false;
+        let mut diag = Vec::new();
+        let p_ld = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < p_ld {
+            match rx.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title }) => {
+                    diag.push(format!("{session_id}:{title}"));
+                    if session_id == "ubol-pop-1" && title == "POP" {
+                        pop_loaded = true;
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            pop_loaded,
+            "uBOL simulation popup failed to finish loading POP; titles={diag:?}"
+        );
+        host.send(EngineCommand::SetActive {
+            session_id: "ubol-pop-1".to_owned(),
+            active: true,
+        })?;
+        // Wait for popup compositor hit-testing & cursor pointer readiness before clicking.
+        let mut pop_cursor_ready = false;
+        let cur_wait = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < cur_wait {
+            host.send(EngineCommand::MouseMove {
+                session_id: "ubol-pop-1".to_owned(),
+                x: 60.0,
+                y: 40.0,
+                modifiers: 0,
+            })?;
+            std::thread::sleep(Duration::from_millis(60));
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    EngineEvent::CursorChanged { session_id, cursor }
+                        if session_id == "ubol-pop-1" && cursor == "pointer" =>
+                    {
+                        pop_cursor_ready = true;
+                    }
+                    EngineEvent::TitleChanged { session_id, title } => {
+                        diag.push(format!("{session_id}:{title}"));
+                    }
+                    _ => {}
+                }
+            }
+            if pop_cursor_ready {
+                break;
+            }
+        }
+        diag.push(format!("pop_cursor_ready={pop_cursor_ready}"));
+        host.send(EngineCommand::MouseButton {
+            session_id: "ubol-pop-1".to_owned(),
+            button: MouseButtonKind::Left,
+            action: ButtonAction::Down,
+            x: 60.0,
+            y: 40.0,
+            modifiers: 0,
+        })?;
+        host.send(EngineCommand::MouseButton {
+            session_id: "ubol-pop-1".to_owned(),
+            button: MouseButtonKind::Left,
+            action: ButtonAction::Up,
+            x: 60.0,
+            y: 40.0,
+            modifiers: 0,
+        })?;
+        let mut dnr_ok = false;
+        let dnr_dl = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < dnr_dl {
+            match rx.try_recv() {
+                Ok(EngineEvent::TitleChanged { session_id, title }) => {
+                    diag.push(format!("{session_id}:{title}"));
+                    if session_id == "ubol-tab-1" && title == "DNR_SCRIPT_PERM_OK" {
+                        dnr_ok = true;
+                        break;
+                    }
+                }
+                _ => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        assert!(
+            dnr_ok,
+            "Expected MV3 DNR + scripting + optional permission + action.getUserSettings to pass; titles={diag:?}"
+        );
+
+        // Install & disable WebExtension theme -> ThemeUpdated(true) then ThemeUpdated(false).
+        host.send(EngineCommand::InstallExtension {
+            path: theme_dir.to_string_lossy().into_owned(),
+        })?;
+        let mut theme_listed = false;
+        let mut theme_activated = false;
+        let th_dl = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < th_dl && !(theme_listed && theme_activated) {
+            match rx.try_recv() {
+                Ok(EngineEvent::ExtensionsUpdated { extensions }) => {
+                    if extensions
+                        .iter()
+                        .any(|e| e.id == theme_id && e.addon_type == "theme" && e.enabled)
+                    {
+                        theme_listed = true;
+                    }
+                }
+                Ok(EngineEvent::ThemeUpdated {
+                    active: true,
+                    frame_color,
+                    ..
+                }) if !frame_color.is_empty() => {
+                    theme_activated = true;
+                }
+                Ok(EngineEvent::ExtensionError { message }) => {
+                    return Err(format!("Theme install error: {message}").into());
+                }
+                _ => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        assert!(
+            theme_listed && theme_activated,
+            "WebExtension theme must list as addon_type=theme and emit ThemeUpdated(active=true); listed={theme_listed} activated={theme_activated}"
+        );
+
+        host.send(EngineCommand::SetExtensionEnabled {
+            id: theme_id.to_owned(),
+            enabled: false,
+        })?;
+        let mut theme_reset = false;
+        let rs_dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < rs_dl {
+            if let Ok(EngineEvent::ThemeUpdated { active: false, .. }) = rx.try_recv() {
+                theme_reset = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            theme_reset,
+            "Disabling WebExtension theme must emit ThemeUpdated(active=false)"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        Ok(())
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "local performance benchmark"]
