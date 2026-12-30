@@ -3235,10 +3235,14 @@ fn render_about_section(
                 }
             } else if ui
                 .add(
-                    Button::new("Install Package (.exe)…")
-                        .icon(Icon::Folder)
-                        .small()
-                        .static_press(),
+                    Button::new(if cfg!(target_os = "windows") {
+                        "Install Package (.exe)…"
+                    } else {
+                        "Install Package…"
+                    })
+                    .icon(Icon::Folder)
+                    .small()
+                    .static_press(),
                 )
                 .clicked
                 && !upd.downloading
@@ -3461,11 +3465,15 @@ fn render_about_section(
                             }
                         } else if ui
                             .add(
-                                Button::new("Select Update Package (.exe)…")
-                                    .icon(Icon::Folder)
-                                    .prominent()
-                                    .small()
-                                    .static_press(),
+                                Button::new(if cfg!(target_os = "windows") {
+                                    "Select Update Package (.exe)…"
+                                } else {
+                                    "Select Update Package…"
+                                })
+                                .icon(Icon::Folder)
+                                .prominent()
+                                .small()
+                                .static_press(),
                             )
                             .clicked
                             && !upd.downloading

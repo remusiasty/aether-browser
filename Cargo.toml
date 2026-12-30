@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "aether-browser"
-version = "0.1.1-dev.4"
+version = "0.1.1-dev.5"
 edition = "2024"
 authors = ["remusiasty"]
 repository = "https://github.com/remusiasty/aether-browser"
@@ -72,6 +72,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 
@@ -85,4 +88,4 @@ lto = "thin"
 codegen-units = 1
 
 [package.metadata.aether]
-display_version = "0.1.1d-dev"
+display_version = "0.1.1e-dev"

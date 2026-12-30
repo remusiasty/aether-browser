@@ -198,7 +198,11 @@ pub fn current_desktop_wallpaper_path() -> Option<PathBuf> {
     {
         windows::desktop_wallpaper_path()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::desktop_wallpaper_path()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         None
     }
@@ -224,13 +228,17 @@ pub fn apply_window_chrome(
     linux::apply_wayland_blur_hint(appearance, glass);
 }
 
-/// Detect whether the OS user prefers Dark Mode (reads Windows Personalize registry on Win11/10).
+/// Detect whether the OS user prefers Dark Mode (reads Windows registry / Linux GTK+GNOME+KDE).
 pub fn detect_system_dark_theme() -> bool {
     #[cfg(target_os = "windows")]
     {
         windows::system_uses_dark_theme()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_uses_dark_theme()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         true
     }
@@ -278,6 +286,10 @@ pub fn default_downloads_dir() -> PathBuf {
     if let Some(dir) = windows::default_downloads_dir() {
         return dir;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = linux::default_downloads_dir() {
+        return dir;
+    }
     std::env::var_os("XDG_DOWNLOAD_DIR")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .or_else(|| std::env::var_os("HOME"))
@@ -301,11 +313,16 @@ pub fn pick_image_file(initial: Option<&std::path::Path>) -> Option<PathBuf> {
     dialog.pick_file()
 }
 
-/// Pick a local Windows update installer (`.exe` / `.msi`) using the native OS file dialog.
+/// Pick a local update installer or package using the native OS file dialog.
 pub fn pick_update_installer_file(initial: Option<&std::path::Path>) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new()
-        .set_title("Select Aether Browser Update Installer")
-        .add_filter("Aether Installer (*.exe, *.msi)", &["exe", "msi"]);
+    let dialog_base = rfd::FileDialog::new().set_title("Select Aether Browser Update Package");
+    #[cfg(target_os = "windows")]
+    let mut dialog = dialog_base.add_filter("Aether Installer (*.exe, *.msi)", &["exe", "msi"]);
+    #[cfg(not(target_os = "windows"))]
+    let mut dialog = dialog_base.add_filter(
+        "Aether Package (*.tar.gz, *.AppImage, *.deb)",
+        &["gz", "tgz", "appimage", "deb"],
+    );
     if let Some(dir) = initial {
         dialog = dialog.set_directory(dir);
     }

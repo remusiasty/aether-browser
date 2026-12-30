@@ -505,8 +505,13 @@ pub fn check_github_updates_with_source(
                     .trim_start_matches('V')
                     .to_owned();
                 update_available = true;
+                let pkg_hint = if cfg!(target_os = "windows") {
+                    "Install Package (.exe)"
+                } else {
+                    "Install Package"
+                };
                 release_note = format!(
-                    "New {} version {newer_tag} tagged on GitHub (current {APP_VERSION}); attach a release installer or select Install Package (.exe).",
+                    "New {} version {newer_tag} tagged on GitHub (current {APP_VERSION}); attach a release installer or select {pkg_hint}.",
                     channel.display_label()
                 );
                 latest_release = Some(GitHubReleaseInfo {
@@ -615,6 +620,25 @@ pub struct SourceUpdatePlan {
     pub relaunch_exe: PathBuf,
 }
 
+fn move_extracted_source_dir(stage: &Path, dest_dir: &Path) -> Result<(), String> {
+    let inner = std::fs::read_dir(stage)
+        .map_err(|e| format!("Failed reading extracted source directory: {e}"))?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| is_aether_source_dir(p))
+        .ok_or_else(|| "Downloaded GitHub source archive contained no Cargo.toml".to_owned())?;
+
+    let _ = std::fs::remove_dir_all(dest_dir);
+    if let Some(parent) = dest_dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::rename(&inner, dest_dir).is_err() {
+        copy_dir_recursive(&inner, dest_dir)?;
+    }
+    let _ = std::fs::remove_dir_all(stage);
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn extract_github_source_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let stage = std::env::temp_dir().join("AetherBrowser-Source-Extract");
@@ -637,30 +661,39 @@ fn extract_github_source_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), Str
     if !status.success() {
         return Err("Failed extracting downloaded source archive".to_owned());
     }
-
-    let inner = std::fs::read_dir(&stage)
-        .map_err(|e| format!("Failed reading extracted source directory: {e}"))?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| is_aether_source_dir(p))
-        .ok_or_else(|| "Downloaded GitHub source archive contained no Cargo.toml".to_owned())?;
-
-    let _ = std::fs::remove_dir_all(dest_dir);
-    if let Some(parent) = dest_dir.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if std::fs::rename(&inner, dest_dir).is_err() {
-        copy_dir_recursive(&inner, dest_dir)?;
-        let _ = std::fs::remove_dir_all(&stage);
-    } else {
-        let _ = std::fs::remove_dir_all(&stage);
-    }
-    Ok(())
+    move_extracted_source_dir(&stage, dest_dir)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn extract_github_source_zip(_zip_path: &Path, _dest_dir: &Path) -> Result<(), String> {
-    Err("Source zip extraction is currently implemented for Windows".to_owned())
+fn extract_github_source_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let stage = std::env::temp_dir().join("AetherBrowser-Source-Extract");
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage)
+        .map_err(|e| format!("Failed creating source extraction staging dir: {e}"))?;
+
+    let unzipped = std::process::Command::new("unzip")
+        .arg("-q")
+        .arg("-o")
+        .arg(zip_path)
+        .arg("-d")
+        .arg(&stage)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !unzipped {
+        let py_ok = std::process::Command::new("python3")
+            .args(["-m", "zipfile", "-e"])
+            .arg(zip_path)
+            .arg(&stage)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !py_ok {
+            return Err(
+                "Failed extracting downloaded source archive (requires `unzip` or `python3`)"
+                    .to_owned(),
+            );
+        }
+    }
+    move_extracted_source_dir(&stage, dest_dir)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -859,6 +892,25 @@ where
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(cur_dir) = cur_exe.parent()
+        && cur_dir.join("gecko-app").join("application.ini").is_file()
+    {
+        let probe = cur_dir.join(".aether_write_probe.tmp");
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&probe)
+            .is_ok()
+        {
+            let _ = std::fs::remove_file(&probe);
+            relaunch_exe = cur_dir.join("aether-browser");
+            install_dir = Some(cur_dir.to_path_buf());
+        }
+    }
+
     Ok(SourceUpdatePlan {
         branch: branch.to_owned(),
         source_dir,
@@ -923,9 +975,55 @@ pub fn launch_source_build_and_relaunch(plan: &SourceUpdatePlan) -> Result<(), S
     Ok(())
 }
 
+/// Generates a POSIX shell script that rebuilds Aether from source and relaunches it.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub fn build_unix_source_update_script(plan: &SourceUpdatePlan) -> String {
+    let src = plan.source_dir.to_string_lossy();
+    let relaunch = plan.relaunch_exe.to_string_lossy();
+    let copy_step = if let Some(ref inst) = plan.install_dir {
+        let inst_s = inst.to_string_lossy();
+        format!(
+            "cp -f '{src}/target/release/aether-browser' '{inst_s}/aether-browser'\n\
+if [ -d '{src}/engine/gecko/app' ]; then mkdir -p '{inst_s}/gecko-app' && cp -rf '{src}/engine/gecko/app/.' '{inst_s}/gecko-app/'; fi\n"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "#!/bin/sh\n\
+set -eu\n\
+sleep 1\n\
+cd '{src}'\n\
+cargo build --release --bin aether-browser\n\
+{copy_step}\
+nohup '{relaunch}' >/dev/null 2>&1 &\n\
+rm -f \"$0\" >/dev/null 2>&1 || true\n"
+    )
+}
+
 #[cfg(not(target_os = "windows"))]
-pub fn launch_source_build_and_relaunch(_plan: &SourceUpdatePlan) -> Result<(), String> {
-    Err("Detached source rebuild & relaunch is currently implemented for Windows".to_owned())
+pub fn launch_source_build_and_relaunch(plan: &SourceUpdatePlan) -> Result<(), String> {
+    let script = build_unix_source_update_script(plan);
+    let script_path = std::env::temp_dir().join(format!("aether_source_update_{}.sh", plan.branch));
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("Failed writing source updater script: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&script_path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o700);
+            let _ = std::fs::set_permissions(&script_path, perms);
+        }
+    }
+    std::process::Command::new("sh")
+        .arg(&script_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed starting Unix source rebuild script: {e}"))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1531,6 +1629,18 @@ mod tests {
         assert!(cmd.contains(r#"cd /d "C:\src\aether-browser""#));
         assert!(cmd.contains(r#"aether_browser_core.dll"#));
         assert!(cmd.contains(r#"start "" "C:\Apps\Aether\aether-browser.exe""#));
+
+        let unix_plan = SourceUpdatePlan {
+            branch: "dev".to_owned(),
+            source_dir: PathBuf::from("/home/alex/aether-browser"),
+            commit_short: "abc1234".to_owned(),
+            install_dir: Some(PathBuf::from("/home/alex/.local/aether")),
+            relaunch_exe: PathBuf::from("/home/alex/.local/aether/aether-browser"),
+        };
+        let sh = build_unix_source_update_script(&unix_plan);
+        assert!(sh.contains("cargo build --release --bin aether-browser"));
+        assert!(sh.contains("cd '/home/alex/aether-browser'"));
+        assert!(sh.contains("nohup '/home/alex/.local/aether/aether-browser'"));
         Ok(())
     }
 }

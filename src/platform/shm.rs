@@ -462,40 +462,118 @@ impl Drop for PlatformShmMapping {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
 struct PlatformShmMapping {
-    file: std::fs::File,
+    _file: std::fs::File,
     bytes_len: usize,
     ptr: *const u8,
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
 unsafe impl Send for PlatformShmMapping {}
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
 impl PlatformShmMapping {
     fn open(name: &str, total_bytes: usize) -> Result<Self, PlatformError> {
+        use std::os::fd::AsRawFd;
+
         if total_bytes < FRAME_HEADER_SIZE {
             return Err(PlatformError::SharedMemory(format!(
                 "SHM mapping '{name}' too small ({total_bytes} < {FRAME_HEADER_SIZE})"
             )));
         }
         let path = std::path::Path::new(name);
-        let file = std::fs::File::open(path)?;
-        // Cross-platform non-Windows compile fallback; POSIX mmap added on Unix builds.
-        let _ = total_bytes;
-        Err(PlatformError::SharedMemory(
-            "Unix mmap shared memory reader requires libc::mmap feature on Unix targets".to_owned(),
-        ))
+        let file = std::fs::File::open(path).map_err(|e| {
+            PlatformError::SharedMemory(format!("Failed opening POSIX SHM '{name}': {e}"))
+        })?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| {
+                PlatformError::SharedMemory(format!("Failed stating POSIX SHM '{name}': {e}"))
+            })?
+            .len();
+        if file_len < total_bytes as u64 {
+            return Err(PlatformError::SharedMemory(format!(
+                "POSIX SHM '{name}' smaller than expected ({file_len} < {total_bytes})"
+            )));
+        }
+        // SAFETY: `file` is an open file descriptor with length >= `total_bytes`; read-only shared
+        // mapping is unmapped cleanly in `Drop`.
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total_bytes,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED || mapped.is_null() {
+            return Err(PlatformError::SharedMemory(format!(
+                "mmap failed for '{name}': {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(Self {
+            _file: file,
+            bytes_len: total_bytes,
+            ptr: mapped.cast::<u8>(),
+        })
     }
 
     fn header(&self) -> &SharedFrameHeader {
-        // SAFETY: Unreachable unless mapping succeeded.
+        // SAFETY: Mapping is >= FRAME_HEADER_SIZE bytes and starts with repr(C) SharedFrameHeader.
+        unsafe { &*self.ptr.cast::<SharedFrameHeader>() }
+    }
+
+    fn slot_slice(&self, slot: usize, needed: usize) -> Option<&[u8]> {
+        let header = self.header();
+        let cap = header.slot_capacity_bytes as usize;
+        let offset = FRAME_HEADER_SIZE.checked_add(slot.checked_mul(cap)?)?;
+        let end = offset.checked_add(needed)?;
+        if end > self.bytes_len {
+            return None;
+        }
+        // SAFETY: `[offset..end]` is bounds-checked against `self.bytes_len`.
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.add(offset), needed) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PlatformShmMapping {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.bytes_len > 0 {
+            // SAFETY: `self.ptr` and `self.bytes_len` came from a valid `libc::mmap` call.
+            unsafe {
+                libc::munmap(self.ptr.cast_mut().cast(), self.bytes_len);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+struct PlatformShmMapping {
+    ptr: *const u8,
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+unsafe impl Send for PlatformShmMapping {}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+impl PlatformShmMapping {
+    fn open(name: &str, _total_bytes: usize) -> Result<Self, PlatformError> {
+        Err(PlatformError::SharedMemory(format!(
+            "Shared memory mapping is not supported on this platform ('{name}')"
+        )))
+    }
+
+    fn header(&self) -> &SharedFrameHeader {
+        // SAFETY: Unreachable unless `open` succeeds.
         unsafe { &*self.ptr.cast::<SharedFrameHeader>() }
     }
 
     fn slot_slice(&self, _slot: usize, _needed: usize) -> Option<&[u8]> {
-        let _ = (&self.file, self.bytes_len);
         None
     }
 }
@@ -723,6 +801,51 @@ mod tests {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value });
             CloseHandle(handle);
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_mmap_shared_frame_reader_roundtrips() -> Result<(), PlatformError> {
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("aether-shm-unix-test-{}.bin", std::process::id()));
+        let slot_capacity = 64usize;
+        let total_bytes = FRAME_HEADER_SIZE + slot_capacity * 2;
+        let mut buf = vec![0u8; total_bytes];
+        // SAFETY: Test buffer is aligned/sized >= FRAME_HEADER_SIZE and exclusively owned here.
+        unsafe {
+            let hdr = &mut *buf.as_mut_ptr().cast::<SharedFrameHeader>();
+            hdr.magic = FRAME_SHM_MAGIC;
+            hdr.version = FRAME_SHM_VERSION;
+            hdr.slot_capacity_bytes = slot_capacity as u32;
+            hdr.gecko_pid = std::process::id();
+            hdr.slot_width[0].store(4, Ordering::Release);
+            hdr.slot_height[0].store(4, Ordering::Release);
+            hdr.slot_stride[0].store(16, Ordering::Release);
+            hdr.active_slot.store(0, Ordering::Release);
+            hdr.seq.store(1, Ordering::Release);
+        }
+        {
+            let mut f = std::fs::File::create(&path)?;
+            f.write_all(&buf)?;
+            f.sync_all()?;
+        }
+
+        let name = path.to_string_lossy().into_owned();
+        let mut reader = SharedFrameReader::open(&name, total_bytes)?;
+        let mut scratch = Vec::new();
+        let upd = reader.read_update_into(&mut scratch);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(
+            upd,
+            Some(FrameUpdate::ShmFull {
+                seq: 1,
+                width: 4,
+                height: 4,
+                ..
+            })
+        ));
         Ok(())
     }
 }

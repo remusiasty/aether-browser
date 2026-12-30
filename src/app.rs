@@ -4860,7 +4860,7 @@ impl AetherBrowserApp {
                             w.wake();
                         }
                     } else {
-                        let ms = u64::from(interval_ms.load(Ordering::Relaxed).clamp(2, 16));
+                        let ms = u64::from(interval_ms.load(Ordering::Relaxed).clamp(2, 8));
                         std::thread::sleep(Duration::from_millis(ms));
                     }
                 }

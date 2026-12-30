@@ -124,9 +124,15 @@ pub fn discover_gecko_runtime(profile_dir: &Path) -> Result<GeckoRuntimePaths, E
         .find(|p| p.is_file())
         .ok_or_else(|| {
             if cfg!(debug_assertions) {
-                EngineError::RuntimeNotFound(
-                    "engine/obj-gecko/dist/bin/firefox.exe (or AETHER_GECKO_BIN)".to_owned(),
-                )
+                if cfg!(target_os = "windows") {
+                    EngineError::RuntimeNotFound(
+                        "engine/obj-gecko/dist/bin/firefox.exe (or AETHER_GECKO_BIN)".to_owned(),
+                    )
+                } else {
+                    EngineError::RuntimeNotFound(
+                        "engine/obj-gecko/dist/bin/firefox (or AETHER_GECKO_BIN)".to_owned(),
+                    )
+                }
             } else {
                 EngineError::RuntimeNotFound(
                     "Bundled Mozilla Gecko runtime was not found alongside Aether Browser. Please reinstall Aether Browser.".to_owned(),
@@ -207,6 +213,26 @@ fn attach_kill_on_close_job(child: &Child) -> Option<ProcessJobGuard> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn cleanup_stale_linux_shm() {
+    let Ok(entries) = std::fs::read_dir("/dev/shm") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Some(rest) = name_str.strip_prefix("aether-gecko-frame-") else {
+            continue;
+        };
+        let Some((pid_str, _)) = rest.split_once('-') else {
+            continue;
+        };
+        if pid_str.parse::<u32>().is_ok() && !Path::new(&format!("/proc/{pid_str}")).exists() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Manages the dedicated Gecko Engine child process, IPC streams, and shared frame readers.
 pub struct GeckoEngineHost {
     child: Option<Child>,
@@ -258,6 +284,8 @@ impl GeckoEngineHost {
         event_tx: mpsc::UnboundedSender<EngineEvent>,
         hw_webrender: bool,
     ) -> Result<Self, EngineError> {
+        #[cfg(target_os = "linux")]
+        cleanup_stale_linux_shm();
         std::fs::create_dir_all(&paths.profile_dir)?;
 
         let app_ini_abs =
@@ -289,6 +317,11 @@ impl GeckoEngineHost {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
 
         let mut child = cmd.spawn()?;
@@ -389,7 +422,16 @@ impl GeckoEngineHost {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
+            #[cfg(unix)]
+            let pgid = child.id() as libc::pid_t;
             let _ = child.kill();
+            #[cfg(unix)]
+            if pgid > 0 {
+                // SAFETY: Child was placed into its own process group via `process_group(0)`.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
             let _ = child.wait();
         }
         self.status = EngineStatus::Stopped;
